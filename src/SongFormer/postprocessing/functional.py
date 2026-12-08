@@ -3,11 +3,7 @@
 
 import numpy as np
 import torch
-from .helpers import (
-    local_maxima,
-    peak_picking,
-    # event_frames_to_time,
-)
+from .helpers import local_maxima, peak_picking
 from labels import ID_TO_LABEL
 from typing import List, Tuple
 
@@ -24,18 +20,18 @@ def postprocess_functional_structure(
     logits,
     config,
 ):
-    # pdb.set_trace()
     boundary_logits = logits["boundary_logits"]
     function_logits = logits["function_logits"]
 
     assert boundary_logits.shape[0] == 1 and function_logits.shape[0] == 1, (
         "Only batch size 1 is supported"
     )
+    if boundary_logits.shape[1] == 0:
+        raise ValueError("Cannot postprocess an empty sequence")
     raw_prob_sections = torch.sigmoid(boundary_logits[0])
     raw_prob_functions = torch.softmax(function_logits[0].transpose(0, 1), dim=0)
 
-    # filter_size=4 * cfg.min_hops_per_beat + 1
-    prob_sections, _ = local_maxima(
+    prob_sections = local_maxima(
         raw_prob_sections, filter_size=config.local_maxima_filter_size
     )
     prob_sections = prob_sections.cpu().numpy()
@@ -44,7 +40,7 @@ def postprocess_functional_structure(
 
     boundary_candidates = peak_picking(
         boundary_activation=prob_sections,
-        window_past=int(12 * config.frame_rates),  # 原来是fps
+        window_past=int(12 * config.frame_rates),
         window_future=int(12 * config.frame_rates),
     )
     boundary = boundary_candidates > 0.0

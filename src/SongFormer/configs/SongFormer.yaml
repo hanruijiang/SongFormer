@@ -11,5 +11,5 @@ transformer_nhead: 8
 transformer_dropout: 0.1
 num_classes: 128
 num_dataset_classes: 64
-frame_rates: 8.333
+frame_rates: 8.333333333333334  # 25 Hz / downsample stride 3
 local_maxima_filter_size: 3

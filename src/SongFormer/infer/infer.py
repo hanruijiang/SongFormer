@@ -4,72 +4,88 @@ import json
 import math
 import multiprocessing as mp
 import os
-import time
-from argparse import Namespace
+import tempfile
 from pathlib import Path
-
-import numpy as np
+from queue import Empty
 
 import librosa
 import torch
 from ema_pytorch import EMA
 from loguru import logger
 from muq import MuQ
-from models.musicfm import MusicFM
 from omegaconf import OmegaConf
 from tqdm import tqdm
 
-mp.set_start_method("spawn", force=True)
-
-MUSICFM_HOME_PATH = os.path.join("ckpts", "MusicFM")
-
-BEFORE_DOWNSAMPLING_FRAME_RATES = 25
-AFTER_DOWNSAMPLING_FRAME_RATES = 8.333
-
-DATASET_LABEL = "SongForm-HX-8Class"
-DATASET_IDS = [5]
-
-TIME_DUR = 420
-INPUT_SAMPLING_RATE = 24000
-
-from labels import DATASET_ID_ALLOWED_LABEL_IDS, DATASET_LABEL_TO_DATASET_ID
+from labels import ALLOWED_LABEL_IDS, DATASET_ID, ID_TO_LABEL
+from models.musicfm import MusicFM
 from postprocessing.functional import postprocess_functional_structure
 
 
-def get_processed_ids(output_path):
-    """Get already processed IDs from output directory"""
-    ids = os.listdir(output_path)
-    ret = []
-    for x in ids:
-        if x.endswith(".json"):
-            ret.append(x.replace(".json", ""))
-    return set(ret)
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+CKPT_DIR = PROJECT_DIR / "ckpts"
+SSL_FRAME_RATE = 25
+INPUT_SAMPLING_RATE = 24000
+LONG_WINDOW_SECONDS = 420
+SHORT_WINDOW_SECONDS = 30
 
 
-def get_processing_ids(input_path, processed_ids_set):
-    """Get IDs to be processed from input directory"""
-    ret = []
-    with open(input_path) as f:
+def valid_output(path):
+    """Only skip complete, structurally valid segment files."""
+    try:
+        with path.open(encoding="utf-8") as f:
+            segments = json.load(f)
+        if not isinstance(segments, list) or not segments:
+            return False
+        previous = 0.0
+        for segment in segments:
+            if not isinstance(segment, dict):
+                return False
+            if segment.get("label") not in ID_TO_LABEL.values():
+                return False
+            start, end = segment.get("start"), segment.get("end")
+            if not all(
+                type(v) in (int, float) and math.isfinite(v)
+                for v in (start, end)
+            ):
+                return False
+            if not math.isclose(start, previous, abs_tol=1e-6) or end <= start:
+                return False
+            previous = end
+        return True
+    except (OSError, ValueError, TypeError, OverflowError):
+        return False
+
+
+def get_processing_ids(input_path, output_dir):
+    """Deduplicate paths and reject ambiguous output filenames."""
+    paths = {}
+    with open(input_path, encoding="utf-8") as f:
         for line in f:
-            if line.strip() and Path(line.strip()).stem not in processed_ids_set:
-                ret.append(line.strip())
-    return ret
+            if not line.strip():
+                continue
+            path = Path(line.strip()).expanduser().absolute()
+            stem = path.stem
+            resolved = path.resolve()
+            if stem in paths and paths[stem].resolve() != resolved:
+                raise ValueError(f"Different inputs share output stem {stem!r}")
+            paths.setdefault(stem, path)
+    return [
+        str(path)
+        for stem, path in paths.items()
+        if not valid_output(output_dir / f"{stem}.json")
+    ]
 
 
-def load_checkpoint(checkpoint_path, device=None):
-    """Load checkpoint from path"""
-    if device is None:
-        device = "cpu"
-
-    if checkpoint_path.endswith(".pt"):
-        checkpoint = torch.load(checkpoint_path, map_location=device)
-    elif checkpoint_path.endswith(".safetensors"):
+def load_checkpoint(checkpoint_path):
+    checkpoint_path = Path(checkpoint_path)
+    if checkpoint_path.suffix == ".pt":
+        # Only load trusted PyTorch checkpoints.
+        return torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    if checkpoint_path.suffix == ".safetensors":
         from safetensors.torch import load_file
 
-        checkpoint = {"model_ema": load_file(checkpoint_path, device=device)}
-    else:
-        raise ValueError("Unsupported checkpoint format. Use .pt or .safetensors")
-    return checkpoint
+        return {"model_ema": load_file(str(checkpoint_path), device="cpu")}
+    raise ValueError("Unsupported checkpoint format. Use .pt or .safetensors")
 
 
 def rule_post_processing(msa_list):
@@ -109,330 +125,310 @@ def rule_post_processing(msa_list):
     return result
 
 
-def inference(rank, queue_input: mp.Queue, queue_output: mp.Queue, args):
-    """Run inference on the input audio"""
+def load_models(rank, args):
     device = f"cuda:{rank}"
+    torch.cuda.set_device(rank)
+    hp = OmegaConf.load(args.config_path)
+    hp.frame_rates = SSL_FRAME_RATE / hp.down_sample_conv_stride
+    if hp.num_classes != 128 or hp.num_dataset_classes != 64:
+        raise ValueError("The pretrained model requires 128 classes and 64 dataset IDs")
 
-    # MuQ model loading (this will automatically fetch the checkpoint from huggingface)
-    muq = MuQ.from_pretrained("OpenMuQ/MuQ-large-msd-iter")
-    muq = muq.to(device).eval()
-
-    # MusicFM model loading
+    muq = MuQ.from_pretrained("OpenMuQ/MuQ-large-msd-iter").to(device).eval()
     musicfm = MusicFM(
-        stat_path=os.path.join(MUSICFM_HOME_PATH, "msd_stats.json"),
-        model_path=os.path.join(MUSICFM_HOME_PATH, "pretrained_msd.pt"),
-    )
-    musicfm = musicfm.to(device)
-    musicfm.eval()
-
-    # Custom model loading based on the config
-    module = importlib.import_module("models." + str(args.model))
-    Model = getattr(module, "Model")
-    hp = OmegaConf.load(os.path.join("configs", args.config_path))
-    model = Model(hp)
-
-    ckpt = load_checkpoint(checkpoint_path=os.path.join("ckpts", args.checkpoint))
-    if ckpt.get("model_ema", None) is not None:
+        stat_path=CKPT_DIR / "MusicFM" / "msd_stats.json",
+        model_path=CKPT_DIR / "MusicFM" / "pretrained_msd.pt",
+    ).to(device).eval()
+    module = importlib.import_module("models." + args.model)
+    model = module.Model(hp)
+    ckpt = load_checkpoint(args.checkpoint)
+    if ckpt.get("model_ema") is not None:
         logger.info("Loading EMA model parameters")
         model_ema = EMA(model, include_online_model=False)
-        model_ema.load_state_dict(ckpt["model_ema"])
-        model.load_state_dict(model_ema.ema_model.state_dict())
+        model_ema.load_state_dict(ckpt["model_ema"], strict=True)
+        model.load_state_dict(model_ema.ema_model.state_dict(), strict=True)
+        del model_ema
     else:
-        logger.info("No EMA model parameters found, using original model")
-        model.load_state_dict(ckpt["model"])
+        logger.info("Loading original model parameters")
+        model.load_state_dict(ckpt["model"], strict=True)
+    del ckpt
+    model = model.to(device).eval()
+    dataset_ids = torch.tensor([DATASET_ID], dtype=torch.long, device=device)
+    label_id_masks = torch.ones((1, 1, hp.num_classes), dtype=torch.bool, device=device)
+    label_id_masks[..., list(ALLOWED_LABEL_IDS)] = False
+    return device, hp, muq, musicfm, model, dataset_ids, label_id_masks
 
-    model.to(device)
-    model.eval()
 
-    num_classes = args.num_classes
-    dataset_id2label_mask = {}
+@torch.no_grad()
+def infer_audio(item, runtime, no_rule_post_processing):
+    device, hp, muq, musicfm, model, dataset_ids, label_id_masks = runtime
+    wav, _ = librosa.load(item, sr=INPUT_SAMPLING_RATE)
+    audio = torch.tensor(wav).to(device)
+    if audio.numel() <= 1024:
+        raise ValueError("Audio is too short for inference")
+    if not torch.isfinite(audio).all():
+        raise ValueError("Audio contains non-finite samples")
 
-    for key, allowed_ids in DATASET_ID_ALLOWED_LABEL_IDS.items():
-        dataset_id2label_mask[key] = np.ones(args.num_classes, dtype=bool)
-        dataset_id2label_mask[key][allowed_ids] = False
+    long_samples = LONG_WINDOW_SECONDS * INPUT_SAMPLING_RATE
+    short_samples = SHORT_WINDOW_SECONDS * INPUT_SAMPLING_RATE
+    chunks = []
+    for start in range(0, audio.numel(), long_samples):
+        segment = audio[start : start + long_samples]
+        if segment.numel() <= 1024:
+            break
 
-    with torch.no_grad():
-        while True:
-            item = queue_input.get()
-            if not item:
-                queue_output.put(None)
-                break
+        muq_long = muq(segment.unsqueeze(0), output_hidden_states=True)["hidden_states"][10]
+        torch.cuda.empty_cache()
+        musicfm_long = musicfm(segment.unsqueeze(0), layer=10)
+        torch.cuda.empty_cache()
 
-            try:
-                # Loading the audio file
-                wav, sr = librosa.load(item, sr=INPUT_SAMPLING_RATE)
-                audio = torch.tensor(wav).to(device)
+        muq_short, musicfm_short = [], []
+        for offset in range(0, segment.numel(), short_samples):
+            part = segment[offset : offset + short_samples]
+            if part.numel() <= 1024:
+                continue
+            muq_short.append(
+                muq(part.unsqueeze(0), output_hidden_states=True)["hidden_states"][10]
+            )
+            torch.cuda.empty_cache()
+            musicfm_short.append(musicfm(part.unsqueeze(0), layer=10))
+            torch.cuda.empty_cache()
+        if not muq_short or not musicfm_short:
+            raise ValueError("No short-window embeddings")
 
-                win_size = args.win_size
-                hop_size = args.hop_size
-                total_len = (
-                    (audio.shape[0] // INPUT_SAMPLING_RATE) // TIME_DUR
-                ) * TIME_DUR + TIME_DUR
-                total_frames = math.ceil(total_len * AFTER_DOWNSAMPLING_FRAME_RATES)
+        embeddings = [
+            torch.cat(musicfm_short, dim=1),
+            torch.cat(muq_short, dim=1),
+            musicfm_long,
+            muq_long,
+        ]
+        lengths = [x.shape[1] for x in embeddings]
+        if max(lengths) - min(lengths) > 4:
+            raise ValueError(f"Embedding shapes differ too much: {lengths}")
+        length = min(lengths)
+        if length < hp.down_sample_conv_kernel_size:
+            raise ValueError("Not enough embedding frames for downsampling")
+        fused = torch.cat([x[:, :length, :] for x in embeddings], dim=-1)
+        if fused.shape[-1] != hp.input_dim_raw:
+            raise ValueError(f"Unexpected fused feature dimension: {fused.shape[-1]}")
 
-                logits = {
-                    "function_logits": np.zeros([total_frames, num_classes]),
-                    "boundary_logits": np.zeros([total_frames]),
-                }
-                logits_num = {
-                    "function_logits": np.zeros([total_frames, num_classes]),
-                    "boundary_logits": np.zeros([total_frames]),
-                }
+        logits = model.predict_logits(fused, dataset_ids, label_id_masks)
+        boundary = logits["boundary_logits"]
+        functions = logits["function_logits"]
+        expected = (
+            length + 2 * hp.down_sample_conv_padding - hp.down_sample_conv_kernel_size
+        ) // hp.down_sample_conv_stride + 1
+        if (
+            boundary.shape != (1, expected)
+            or functions.shape != (1, expected, hp.num_classes)
+            or expected <= 0
+        ):
+            raise ValueError("Unexpected SongFormer output shape")
+        if not torch.isfinite(boundary).all() or not torch.isfinite(
+            functions[..., list(ALLOWED_LABEL_IDS)]
+        ).all():
+            raise ValueError("Non-finite model logits")
+        # Keep the original CPU float64 postprocessing precision.
+        chunks.append({
+            "boundary_logits": boundary.to(device="cpu", dtype=torch.float64),
+            "function_logits": functions.to(device="cpu", dtype=torch.float64),
+        })
+        del embeddings, fused, logits, boundary, functions
+        del muq_long, musicfm_long, muq_short, musicfm_short
+    if not chunks:
+        raise ValueError("Audio is too short for inference")
 
-                lens = 0
-                i = 0
-                while True:
-                    start_idx = i * INPUT_SAMPLING_RATE
-                    end_idx = min((i + win_size) * INPUT_SAMPLING_RATE, audio.shape[-1])
-                    if start_idx >= audio.shape[-1]:
-                        break
-                    if end_idx - start_idx <= 1024:
-                        break
-                    audio_seg = audio[start_idx:end_idx]
+    logits = {
+        key: torch.cat([chunk[key] for chunk in chunks], dim=1)
+        for key in ("boundary_logits", "function_logits")
+    }
+    msa = postprocess_functional_structure(logits, hp)
+    if msa[-1][1] != "end":
+        raise ValueError("Postprocessing returned no end marker")
+    if not no_rule_post_processing:
+        msa = rule_post_processing(msa)
+    return [
+        {"label": label, "start": start, "end": msa[i + 1][0]}
+        for i, (start, label) in enumerate(msa[:-1])
+    ]
 
-                    # MuQ embedding
-                    muq_output = muq(audio_seg.unsqueeze(0), output_hidden_states=True)
-                    muq_embd_420s = muq_output["hidden_states"][10]
-                    del muq_output
-                    torch.cuda.empty_cache()
 
-                    # MusicFM embedding
-                    musicfm_embd_420s = musicfm(
-                        audio_seg.unsqueeze(0), layer=10
+def write_output(item, output_dir, segments):
+    target = Path(output_dir) / f"{Path(item).stem}.json"
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=target.parent,
+            prefix=f".{target.stem}.", suffix=".tmp", delete=False
+        ) as f:
+            temporary = Path(f.name)
+            json.dump(segments, f, indent=4, ensure_ascii=False, allow_nan=False)
+        os.replace(temporary, target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
+def inference(rank, worker_id, queue_input, queue_output, args):
+    try:
+        runtime = load_models(rank, args)
+    except Exception:
+        logger.exception(f"Worker {worker_id} initialization failed")
+        queue_output.put(("worker_error", worker_id, None))
+        return
+    queue_output.put(("worker_ready", worker_id, None))
+    while True:
+        item = queue_input.get()
+        if item is None:
+            queue_output.put(("worker_done", worker_id, None))
+            return
+        try:
+            segments = infer_audio(item, runtime, args.no_rule_post_processing)
+            write_output(item, args.output_path, segments)
+        except Exception:
+            logger.exception(f"Worker {worker_id} failed on {item}")
+            queue_output.put(("error", worker_id, item))
+            torch.cuda.empty_cache()
+        else:
+            queue_output.put(("success", worker_id, item))
+
+
+def receive(queue_output, processes, done):
+    while True:
+        try:
+            return queue_output.get(timeout=1)
+        except Empty:
+            for worker_id, process in enumerate(processes):
+                if process.exitcode not in (None, 0):
+                    raise RuntimeError(
+                        f"Worker {worker_id} exited unexpectedly ({process.exitcode})"
                     )
-                    torch.cuda.empty_cache()
-
-                    wraped_muq_embd_30s = []
-                    wraped_musicfm_embd_30s = []
-
-                    for idx_30s in range(i, i + hop_size, 30):
-                        start_idx_30s = idx_30s * INPUT_SAMPLING_RATE
-                        end_idx_30s = min(
-                            (idx_30s + 30) * INPUT_SAMPLING_RATE,
-                            audio.shape[-1],
-                            (i + hop_size) * INPUT_SAMPLING_RATE,
-                        )
-                        if start_idx_30s >= audio.shape[-1]:
-                            break
-                        if end_idx_30s - start_idx_30s <= 1024:
-                            continue
-                        wraped_muq_embd_30s.append(
-                            muq(
-                                audio[start_idx_30s:end_idx_30s].unsqueeze(0),
-                                output_hidden_states=True,
-                            )["hidden_states"][10]
-                        )
-                        torch.cuda.empty_cache()
-                        wraped_musicfm_embd_30s.append(
-                            musicfm(
-                                audio[start_idx_30s:end_idx_30s].unsqueeze(0),
-                                layer=10,
-                            )
-                        )
-                        torch.cuda.empty_cache()
-
-                    wraped_muq_embd_30s = torch.concatenate(wraped_muq_embd_30s, dim=1)
-                    wraped_musicfm_embd_30s = torch.concatenate(
-                        wraped_musicfm_embd_30s, dim=1
-                    )
-                    all_embds = [
-                        wraped_musicfm_embd_30s,
-                        wraped_muq_embd_30s,
-                        musicfm_embd_420s,
-                        muq_embd_420s,
-                    ]
-
-                    if len(all_embds) > 1:
-                        embd_lens = [x.shape[1] for x in all_embds]
-                        max_embd_len = max(embd_lens)
-                        min_embd_len = min(embd_lens)
-                        if abs(max_embd_len - min_embd_len) > 4:
-                            raise ValueError(
-                                f"Embedding shapes differ too much: {max_embd_len} vs {min_embd_len}"
-                            )
-
-                        for idx in range(len(all_embds)):
-                            all_embds[idx] = all_embds[idx][:, :min_embd_len, :]
-
-                    embd = torch.concatenate(all_embds, axis=-1)
-
-                    dataset_label = DATASET_LABEL
-                    dataset_ids = torch.Tensor(DATASET_IDS).to(device, dtype=torch.long)
-                    msa_info, chunk_logits = model.infer(
-                        input_embeddings=embd,
-                        dataset_ids=dataset_ids,
-                        label_id_masks=torch.Tensor(
-                            dataset_id2label_mask[
-                                DATASET_LABEL_TO_DATASET_ID[dataset_label]
-                            ]
-                        )
-                        .to(device, dtype=bool)
-                        .unsqueeze(0)
-                        .unsqueeze(0),
-                        with_logits=True,
-                    )
-
-                    start_frame = int(i * AFTER_DOWNSAMPLING_FRAME_RATES)
-                    end_frame = start_frame + min(
-                        math.ceil(hop_size * AFTER_DOWNSAMPLING_FRAME_RATES),
-                        chunk_logits["boundary_logits"][0].shape[0],
-                    )
-
-                    logits["function_logits"][start_frame:end_frame, :] += (
-                        chunk_logits["function_logits"][0].detach().cpu().numpy()
-                    )
-                    logits["boundary_logits"][start_frame:end_frame] = (
-                        chunk_logits["boundary_logits"][0].detach().cpu().numpy()
-                    )
-                    logits_num["function_logits"][start_frame:end_frame, :] += 1
-                    logits_num["boundary_logits"][start_frame:end_frame] += 1
-                    lens += end_frame - start_frame
-
-                    i += hop_size
-                if lens == 0:
-                    raise ValueError("Audio is too short for inference")
-                logits["function_logits"] /= np.maximum(logits_num["function_logits"], 1)
-                logits["boundary_logits"] /= np.maximum(logits_num["boundary_logits"], 1)
-
-                logits["function_logits"] = torch.from_numpy(
-                    logits["function_logits"][:lens]
-                ).unsqueeze(0)
-                logits["boundary_logits"] = torch.from_numpy(
-                    logits["boundary_logits"][:lens]
-                ).unsqueeze(0)
-
-                msa_infer_output = postprocess_functional_structure(logits, hp)
-
-                assert msa_infer_output[-1][-1] == "end"
-                if not args.no_rule_post_processing:
-                    msa_infer_output = rule_post_processing(msa_infer_output)
-                msa_json = []
-                for idx in range(len(msa_infer_output) - 1):
-                    msa_json.append(
-                        {
-                            "label": msa_infer_output[idx][1],
-                            "start": msa_infer_output[idx][0],
-                            "end": msa_infer_output[idx + 1][0],
-                        }
-                    )
-                json.dump(
-                    msa_json,
-                    open(os.path.join(args.output_dir, f"{Path(item).stem}.json"), "w"),
-                    indent=4,
-                    ensure_ascii=False,
-                )
-
-                queue_output.put(None)
-
-            except Exception as e:
-                queue_output.put(None)
-                logger.error(f"process {rank} error\n{item}\n{e}")
+            if all(p.exitcode is not None for p in processes):
+                raise RuntimeError("All workers exited before reporting all results")
+            # A normally exited worker may have a queued completion message.
+            # The queue timeout is a polling interval, not an inference deadline.
 
 
-def deal_with_output(output_path, queue_output, length):
-    """Handle output data from the queue"""
-    pbar = tqdm(range(length), desc="getting inference output")
-    for _ in pbar:
-        data = queue_output.get()
-        if not data:
-            continue
+def deal_with_output(queue_output, processes, length):
+    completed = failed = 0
+    done = set()
+    with tqdm(total=length, desc="getting inference output") as progress:
+        while completed < length or len(done) < len(processes):
+            status, worker_id, item = receive(queue_output, processes, done)
+            if status == "worker_done":
+                done.add(worker_id)
+            elif status in ("success", "error"):
+                completed += 1
+                failed += status == "error"
+                progress.update(1)
+            else:
+                raise RuntimeError(f"Unexpected worker message: {status}")
+            if len(done) == len(processes) and completed != length:
+                raise RuntimeError("Workers exited with unfinished tasks")
+    logger.info(f"Total: {length}; succeeded: {completed - failed}; failed: {failed}")
+    return int(failed > 0)
 
 
 def main(args):
-    input_path = args.input_path
-    output_path = args.output_path
-    gpu_num = args.gpu_num
-    num_thread_per_gpu = args.num_thread_per_gpu
-    debug = args.debug
-
-    os.makedirs(output_path, exist_ok=True)
-
-    processed_ids = get_processed_ids(output_path=output_path)
-    processing_ids = get_processing_ids(input_path, processed_ids)
-
-    num_threads = num_thread_per_gpu * gpu_num
-
-    queue_input: mp.Queue = mp.Queue()
-    queue_output: mp.Queue = mp.Queue()
-
-    init_args = Namespace(
-        output_dir=output_path,
-        win_size=420,
-        hop_size=420,
-        num_classes=128,
-        model=args.model,
-        checkpoint=args.checkpoint,
-        config_path=args.config_path,
-        no_rule_post_processing=args.no_rule_post_processing,
-    )
-
-    processes = []
-
+    # Paths for custom model/config files remain relative to their original
+    # directories unless the user supplies absolute paths.
+    args.input_path = Path(args.input_path).expanduser().resolve(strict=True)
+    if not args.input_path.is_file():
+        raise ValueError("Input SCP must be a file")
+    args.output_path = Path(args.output_path).expanduser().resolve()
+    args.output_path.mkdir(parents=True, exist_ok=True)
+    processing_ids = get_processing_ids(args.input_path, args.output_path)
     if not processing_ids:
-        return
+        logger.info("No pending audio files")
+        return 0
 
-    if debug:
-        queue_input.put(processing_ids[0])
-        queue_input.put(None)
+    if args.gpu_num <= 0 or args.num_thread_per_gpu <= 0:
+        raise ValueError("GPU and process counts must be positive")
+    if args.gpu_num > torch.cuda.device_count():
+        raise ValueError("Requested GPU count exceeds visible CUDA devices")
+    args.checkpoint = (CKPT_DIR / args.checkpoint).resolve(strict=True)
+    args.config_path = (PROJECT_DIR / "configs" / args.config_path).resolve(strict=True)
+    for path in (
+        args.checkpoint, args.config_path,
+        CKPT_DIR / "MusicFM" / "msd_stats.json",
+        CKPT_DIR / "MusicFM" / "pretrained_msd.pt",
+    ):
+        if not path.is_file():
+            raise FileNotFoundError(path)
 
-        inference(0, queue_input, queue_output, init_args)
+    if args.debug:
+        runtime = load_models(0, args)
+        item = processing_ids[0]
+        segments = infer_audio(item, runtime, args.no_rule_post_processing)
+        write_output(item, args.output_path, segments)
+        return 0
 
-        print("debug exit")
-        exit(0)
+    context = mp.get_context("spawn")
+    queue_input = context.Queue()
+    queue_output = context.Queue()
+    processes = []
+    finished = False
+    # No more workers than pending inputs.
+    count = min(len(processing_ids), args.gpu_num * args.num_thread_per_gpu)
+    try:
+        for worker_id in range(count):
+            process = context.Process(
+                target=inference,
+                args=(worker_id % args.gpu_num, worker_id, queue_input, queue_output, args),
+            )
+            process.start()
+            processes.append(process)
+        ready = set()
+        while len(ready) < count:
+            status, worker_id, _ = receive(queue_output, processes, set())
+            if status != "worker_ready":
+                raise RuntimeError(f"Worker {worker_id} initialization failed ({status})")
+            ready.add(worker_id)
+        for item in processing_ids:
+            queue_input.put(item)
+        for _ in processes:
+            queue_input.put(None)
 
-    for thread_num in range(num_threads):
-        rank = thread_num % gpu_num
-        print(f"num_threads: {thread_num} on GPU {rank}")
-        time.sleep(0.2)
-        p = mp.Process(
-            target=inference,
-            args=(rank, queue_input, queue_output, init_args),
-            daemon=True,
-        )
-        p.start()
-        processes.append(p)
-
-    for wav_id in tqdm(processing_ids, desc="add data to queue"):
-        queue_input.put(wav_id)
-
-    for _ in range(num_threads):
-        queue_input.put(None)
-
-    deal_with_output(output_path, queue_output, len(processing_ids))
-
-    for p in processes:
-        p.join()
+        result = deal_with_output(queue_output, processes, len(processing_ids))
+        for process in processes:
+            process.join()
+            if process.exitcode != 0:
+                raise RuntimeError(f"Worker exited with code {process.exitcode}")
+        finished = True
+        return result
+    finally:
+        if not finished:
+            for process in processes:
+                if process.is_alive():
+                    process.terminate()
+            for process in processes:
+                process.join(timeout=5)
+                if process.is_alive():
+                    process.kill()
+                    process.join()
+            queue_input.cancel_join_thread()
+            queue_output.cancel_join_thread()
+        queue_input.close()
+        queue_output.close()
+        if finished:
+            queue_input.join_thread()
+            queue_output.join_thread()
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-
-    parser.add_argument(
-        "--input_path", "-i", type=str, required=True, help="Input file path"
-    )
-    parser.add_argument(
-        "--output_path", "-o", type=str, required=True, help="Output file path"
-    )
-    parser.add_argument(
-        "--gpu_num", "-gn", type=int, default=1, help="Number of GPUs, default is 1"
-    )
-    parser.add_argument(
-        "--num_thread_per_gpu",
-        "-tn",
-        type=int,
-        default=1,
-        help="Number of threads per GPU, default is 1",
-    )
-    parser.add_argument("--model", type=str, default="SongFormer", help="Model to use")
-    parser.add_argument("--checkpoint", type=str, default="SongFormer.safetensors", help="Checkpoint path")
-    parser.add_argument("--config_path", type=str, default="SongFormer.yaml", help="Configuration file path")
-    parser.add_argument(
-        "--no_rule_post_processing",
-        action="store_true",
-        help="Disable rule-based post-processing",
-    )
-    parser.add_argument("--debug", action="store_true", help="Enable debug mode")
-
-    args = parser.parse_args()
-
-    main(args=args)
+    parser = argparse.ArgumentParser(description="SongFormer audio structure inference")
+    parser.add_argument("--input_path", "-i", required=True, help="Input SCP file")
+    parser.add_argument("--output_path", "-o", required=True, help="Output directory")
+    parser.add_argument("--gpu_num", "-gn", type=int, default=1)
+    parser.add_argument("--num_thread_per_gpu", "-tn", type=int, default=1)
+    parser.add_argument("--model", default="SongFormer")
+    parser.add_argument("--checkpoint", default="SongFormer.safetensors")
+    parser.add_argument("--config_path", default="SongFormer.yaml")
+    parser.add_argument("--no_rule_post_processing", action="store_true")
+    parser.add_argument("--debug", action="store_true")
+    try:
+        raise SystemExit(main(parser.parse_args()))
+    except KeyboardInterrupt:
+        raise SystemExit(130)
+    except Exception:
+        logger.exception("Inference failed")
+        raise SystemExit(1)

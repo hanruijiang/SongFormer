@@ -33,8 +33,6 @@ class WrapedTransformerEncoder(nn.Module):
         self, input_dim, transformer_input_dim, num_layers=1, nhead=8, dropout=0.1
     ):
         super().__init__()
-        self.input_dim = input_dim
-        self.transformer_input_dim = transformer_input_dim
 
         if input_dim != transformer_input_dim:
             self.input_proj = nn.Sequential(
@@ -58,19 +56,8 @@ class WrapedTransformerEncoder(nn.Module):
             rotary_pos_emb=True,
         )
 
-    def forward(self, x, src_key_padding_mask=None):
-        """
-        The input src_key_padding_mask is a B x T boolean mask, where True indicates masked positions.
-        However, in x-transformers, False indicates masked positions.
-        Therefore, it needs to be converted so that False represents masked positions.
-        """
-        x = self.input_proj(x)
-        mask = (
-            ~torch.tensor(src_key_padding_mask, dtype=torch.bool, device=x.device)
-            if src_key_padding_mask is not None
-            else None
-        )
-        return self.transformer(x, mask=mask)
+    def forward(self, x):
+        return self.transformer(self.input_proj(x), mask=None)
 
 
 class TimeDownsample(nn.Module):
@@ -127,14 +114,6 @@ class TimeDownsample(nn.Module):
         return x_c
 
 
-class AddFuse(nn.Module):
-    def __init__(self):
-        super(AddFuse, self).__init__()
-
-    def forward(self, x, cond):
-        return x + cond
-
-
 class Model(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -154,7 +133,6 @@ class Model(nn.Module):
             dropout=config.down_sample_conv_dropout,
             padding=config.down_sample_conv_padding,
         )
-        self.AddFuse = AddFuse()
         self.transformer = WrapedTransformerEncoder(
             input_dim=config.transformer_encoder_input_dim,
             transformer_input_dim=config.transformer_input_dim,
@@ -165,43 +143,35 @@ class Model(nn.Module):
         self.boundary_head = Head(config.transformer_input_dim, 1)
         self.function_head = Head(config.transformer_input_dim, config.num_classes)
 
+    @torch.no_grad()
+    def predict_logits(self, input_embeddings, dataset_ids, label_id_masks):
+        input_embeddings = self.mixed_win_downsample(input_embeddings)
+        input_embeddings = self.input_norm(input_embeddings)
+        logits = self.down_sample_conv(input_embeddings)
+
+        dataset_prefix = self.dataset_class_prefix(dataset_ids)
+        dataset_prefix_expand = dataset_prefix.unsqueeze(1).expand(
+            logits.size(0), 1, -1
+        )
+        logits = logits + dataset_prefix_expand
+        logits = self.transformer(logits)
+
+        function_logits = self.function_head(logits)
+        boundary_logits = self.boundary_head(logits).squeeze(-1)
+        function_logits = function_logits.masked_fill(
+            label_id_masks.expand_as(function_logits), -float("inf")
+        )
+        return {
+            "function_logits": function_logits,
+            "boundary_logits": boundary_logits,
+        }
+
+    @torch.no_grad()
     def infer(
-        self,
-        input_embeddings,
-        dataset_ids,
-        label_id_masks,
-        prefix: str = None,
-        with_logits=False,
+        self, input_embeddings, dataset_ids, label_id_masks, with_logits=False
     ):
-        with torch.no_grad():
-            input_embeddings = self.mixed_win_downsample(input_embeddings)
-            input_embeddings = self.input_norm(input_embeddings)
-            logits = self.down_sample_conv(input_embeddings)
-
-            dataset_prefix = self.dataset_class_prefix(dataset_ids)
-            dataset_prefix_expand = dataset_prefix.unsqueeze(1).expand(
-                logits.size(0), 1, -1
-            )
-            logits = self.AddFuse(x=logits, cond=dataset_prefix_expand)
-            logits = self.transformer(x=logits, src_key_padding_mask=None)
-
-            function_logits = self.function_head(logits)
-            boundary_logits = self.boundary_head(logits).squeeze(-1)
-
-            logits = {
-                "function_logits": function_logits,
-                "boundary_logits": boundary_logits,
-            }
-
-            expanded_mask = label_id_masks.expand(
-                -1, logits["function_logits"].size(1), -1
-            )
-            logits["function_logits"] = logits["function_logits"].masked_fill(
-                expanded_mask, -float("inf")
-            )
-
-            msa_info = postprocess_functional_structure(
-                logits=logits, config=self.config
-            )
-
+        logits = self.predict_logits(
+            input_embeddings, dataset_ids, label_id_masks
+        )
+        msa_info = postprocess_functional_structure(logits, self.config)
         return (msa_info, logits) if with_logits else msa_info

@@ -27,7 +27,6 @@ def local_maxima(tensor, filter_size=41):
     local_maxima_mask = torch.eq(
         rolling_view[:, :, center], torch.max(rolling_view, dim=-1).values
     )
-    local_maxima_indices = local_maxima_mask.nonzero()
 
     # Initialize a new PyTorch tensor with zeros and the same shape as the input tensor
     output_arr = torch.zeros_like(tensor)
@@ -37,7 +36,7 @@ def local_maxima(tensor, filter_size=41):
 
     output_arr = output_arr.reshape(original_shape)
 
-    return output_arr, local_maxima_indices
+    return output_arr
 
 
 def peak_picking(boundary_activation, window_past=12, window_future=6):
