@@ -12,3 +12,6 @@ src/SongFormer/ckpts/MusicFM/
 src/SongFormer/ckpts/*.pt
 src/SongFormer/ckpts/*.safetensors
 results/
+*.tmp
+*.part
+*.incomplete
