@@ -7,6 +7,7 @@ from .helpers import local_maxima, peak_picking
 from labels import ID_TO_LABEL
 from typing import List, Tuple
 
+SSL_FRAME_RATE = 25
 MsaInfo = List[Tuple[float, str]]
 
 
@@ -20,6 +21,7 @@ def postprocess_functional_structure(
     logits,
     config,
 ):
+    frame_rate = SSL_FRAME_RATE / config.down_sample_conv_stride
     boundary_logits = logits["boundary_logits"]
     function_logits = logits["function_logits"]
 
@@ -40,14 +42,14 @@ def postprocess_functional_structure(
 
     boundary_candidates = peak_picking(
         boundary_activation=prob_sections,
-        window_past=int(12 * config.frame_rates),
-        window_future=int(12 * config.frame_rates),
+        window_past=int(12 * frame_rate),
+        window_future=int(12 * frame_rate),
     )
     boundary = boundary_candidates > 0.0
 
-    duration = len(prob_sections) / config.frame_rates
+    duration = len(prob_sections) / frame_rate
     pred_boundary_times = event_frames_to_time(
-        frame_rates=config.frame_rates, boundary=np.flatnonzero(boundary)
+        frame_rates=frame_rate, boundary=np.flatnonzero(boundary)
     )
     if len(pred_boundary_times) == 0 or pred_boundary_times[0] != 0:
         pred_boundary_times = np.insert(pred_boundary_times, 0, 0)

@@ -18,12 +18,11 @@ from tqdm import tqdm
 
 from labels import ALLOWED_LABEL_IDS, DATASET_ID, ID_TO_LABEL
 from models.musicfm import MusicFM
-from postprocessing.functional import postprocess_functional_structure
+from postprocessing.functional import SSL_FRAME_RATE, postprocess_functional_structure
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
 CKPT_DIR = PROJECT_DIR / "ckpts"
-SSL_FRAME_RATE = 25
 INPUT_SAMPLING_RATE = 24000
 LONG_WINDOW_SECONDS = 420
 SHORT_WINDOW_SECONDS = 30
@@ -129,7 +128,6 @@ def load_models(rank, args):
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
     hp = OmegaConf.load(args.config_path)
-    hp.frame_rates = SSL_FRAME_RATE / hp.down_sample_conv_stride
     if hp.num_classes != 128 or hp.num_dataset_classes != 64:
         raise ValueError("The pretrained model requires 128 classes and 64 dataset IDs")
 
@@ -223,6 +221,17 @@ def infer_audio(item, runtime, no_rule_post_processing):
             or expected <= 0
         ):
             raise ValueError("Unexpected SongFormer output shape")
+        if segment.numel() == long_samples:
+            nominal_frames = LONG_WINDOW_SECONDS * SSL_FRAME_RATE
+            nominal_output = (
+                nominal_frames + 2 * hp.down_sample_conv_padding
+                - hp.down_sample_conv_kernel_size
+            ) // hp.down_sample_conv_stride + 1
+            if expected != nominal_output:
+                logger.warning(
+                    f"Full window at sample {start} has {expected} output frames "
+                    f"(nominal {nominal_output}); retaining actual aligned frames"
+                )
         if not torch.isfinite(boundary).all() or not torch.isfinite(
             functions[..., list(ALLOWED_LABEL_IDS)]
         ).all():
@@ -302,10 +311,13 @@ def receive(queue_output, processes, done):
                     raise RuntimeError(
                         f"Worker {worker_id} exited unexpectedly ({process.exitcode})"
                     )
+                if process.exitcode == 0 and worker_id not in done:
+                    raise RuntimeError(
+                        f"Worker {worker_id} exited without reporting completion"
+                    )
             if all(p.exitcode is not None for p in processes):
                 raise RuntimeError("All workers exited before reporting all results")
-            # A normally exited worker may have a queued completion message.
-            # The queue timeout is a polling interval, not an inference deadline.
+            # The timeout polls worker status; it is not an inference deadline.
 
 
 def deal_with_output(queue_output, processes, length):
