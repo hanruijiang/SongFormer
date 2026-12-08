@@ -4,30 +4,15 @@ from x_transformers import Encoder
 
 
 class Head(nn.Module):
-    def __init__(self, input_dim, output_dim, hidden_dims=None, activation="silu"):
+    def __init__(self, input_dim, output_dim):
         super().__init__()
-        hidden_dims = hidden_dims or []
-        act_layers = {"relu": nn.ReLU, "silu": nn.SiLU, "gelu": nn.GELU}
-        act_layer = act_layers.get(activation.lower())
-        if not act_layer:
-            raise ValueError(f"Unsupported activation: {activation}")
-
-        dims = [input_dim] + hidden_dims + [output_dim]
-        layers = []
-        for i in range(len(dims) - 1):
-            layers.append(nn.Linear(dims[i], dims[i + 1]))
-            if i < len(dims) - 2:
-                layers.append(act_layer())
-        self.net = nn.Sequential(*layers)
+        self.net = nn.Sequential(nn.Linear(input_dim, output_dim))
 
     def forward(self, x):
-        batch, T, C = x.shape
-        x = x.reshape(-1, C)
-        x = self.net(x)
-        return x.reshape(batch, T, -1)
+        return self.net(x)
 
 
-class WrapedTransformerEncoder(nn.Module):
+class WrappedTransformerEncoder(nn.Module):
     def __init__(
         self, input_dim, transformer_input_dim, num_layers=1, nhead=8, dropout=0.1
     ):
@@ -131,7 +116,7 @@ class Model(nn.Module):
             dropout=config.down_sample_conv_dropout,
             padding=config.down_sample_conv_padding,
         )
-        self.transformer = WrapedTransformerEncoder(
+        self.transformer = WrappedTransformerEncoder(
             input_dim=config.transformer_encoder_input_dim,
             transformer_input_dim=config.transformer_input_dim,
             num_layers=config.num_transformer_layers,

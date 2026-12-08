@@ -24,7 +24,6 @@ class MelSTFT(nn.Module):
         n_fft=2048,
         hop_length=240,
         n_mels=128,
-        is_db=False,
     ):
         super(MelSTFT, self).__init__()
 
@@ -33,13 +32,7 @@ class MelSTFT(nn.Module):
             sample_rate=sample_rate, n_fft=n_fft, hop_length=hop_length, n_mels=n_mels
         )
 
-        # amplitude to decibel
-        self.is_db = is_db
-        if is_db:
-            self.amplitude_to_db = torchaudio.transforms.AmplitudeToDB()
+        self.amplitude_to_db = torchaudio.transforms.AmplitudeToDB()
 
     def forward(self, waveform):
-        if self.is_db:
-            return self.amplitude_to_db(self.mel_stft(waveform))
-        else:
-            return self.mel_stft(waveform)
+        return self.amplitude_to_db(self.mel_stft(waveform))

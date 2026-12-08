@@ -4,10 +4,15 @@ import json
 import math
 import multiprocessing as mp
 import os
+from contextlib import nullcontext
+from functools import partial
 from queue import Empty
 
 import librosa
+import numpy as np
 import torch
+from torch.nn.attention import SDPBackend, sdpa_kernel
+from x_transformers.attend import Attend
 from ema_pytorch import EMA
 from loguru import logger
 from muq import MuQ
@@ -16,6 +21,7 @@ from tqdm import tqdm
 
 from labels import ALLOWED_LABEL_IDS, DATASET_ID, ID_TO_LABEL
 from models.musicfm import MusicFM
+from models.sdpa import enable_conformer_sdpa, extract_conformer_hidden_state
 from postprocessing.functional import SSL_FRAME_RATE, postprocess_functional_structure
 from utils.fetch_pretrained import prepare_muq
 
@@ -93,7 +99,7 @@ def rule_post_processing(msa_list):
 
     while len(result) > 2:
         first_duration = result[1][0] - result[0][0]
-        if first_duration < 1.0 and len(result) > 2:
+        if first_duration < 1.0:
             result[0] = (result[0][0], result[1][1])
             result = [result[0]] + result[2:]
         else:
@@ -122,9 +128,27 @@ def rule_post_processing(msa_list):
     return result
 
 
+def resolve_precision(precision):
+    if precision == "auto":
+        major, _ = torch.cuda.get_device_capability()
+        if major >= 8 and torch.cuda.is_bf16_supported():
+            precision = "bf16"
+        elif major >= 7:
+            precision = "fp16"
+        else:
+            precision = "fp32"
+    if precision == "bf16" and not torch.cuda.is_bf16_supported():
+        raise ValueError("BF16 is not supported by this GPU")
+    return {"bf16": torch.bfloat16, "fp16": torch.float16,
+            "fp32": torch.float32}[precision]
+
+
 def load_models(rank, args):
     device = f"cuda:{rank}"
     torch.cuda.set_device(rank)
+    amp_dtype = resolve_precision(args.precision)
+    torch.backends.cuda.matmul.allow_tf32 = amp_dtype != torch.float32
+    torch.backends.cudnn.allow_tf32 = amp_dtype != torch.float32
     hp = OmegaConf.load(args.config_path)
     if hp.num_classes != 128 or hp.num_dataset_classes != 64:
         raise ValueError("The pretrained model requires 128 classes and 64 dataset IDs")
@@ -148,62 +172,128 @@ def load_models(rank, args):
         model.load_state_dict(ckpt["model"], strict=True)
     del ckpt
     model = model.to(device).eval()
+    enable_conformer_sdpa(musicfm.conformer)
+    enable_conformer_sdpa(muq.model.conformer)
+    if args.attention == "math":
+        # x-transformers selects its own SDPA context inside forward.
+        for module in model.modules():
+            if isinstance(module, Attend) and module.flash:
+                module.sdp_context_manager = partial(sdpa_kernel, SDPBackend.MATH)
+    logger.info(f"{device}: precision={amp_dtype}, attention={args.attention}, "
+                f"muq_fp32={args.muq_fp32}, ssl_batch_size={args.ssl_batch_size}")
     dataset_ids = torch.tensor([DATASET_ID], dtype=torch.long, device=device)
     label_id_masks = torch.ones((1, 1, hp.num_classes), dtype=torch.bool, device=device)
     label_id_masks[..., list(ALLOWED_LABEL_IDS)] = False
-    return device, hp, muq, musicfm, model, dataset_ids, label_id_masks
+    return device, hp, muq, musicfm, model, dataset_ids, label_id_masks, amp_dtype
 
 
-@torch.no_grad()
-def infer_audio(item, runtime, no_rule_post_processing):
-    device, hp, muq, musicfm, model, dataset_ids, label_id_masks = runtime
+def extract_muq(muq, audio, force_fp32):
+    # The pinned MuQ uses the same HF Conformer as MusicFM. Keep its
+    # waveform frontend and normalization in FP32 and skip the unused head.
+    encoder = muq.model
+    with torch.autocast("cuda", enabled=False):
+        features = encoder.preprocessing(audio.float(), features=["melspec_2048"])
+        features = encoder.normalize(features)["melspec_2048"]
+
+    def encode():
+        return extract_conformer_hidden_state(
+            encoder.conformer, encoder.conv(features), layer=10
+        )
+
+    if force_fp32:
+        with torch.autocast("cuda", enabled=False):
+            return encode()
+
+    embedding = encode()
+    if not torch.isfinite(embedding).all():
+        logger.warning("Non-finite MuQ embedding; retrying without autocast")
+        del embedding
+        with torch.autocast("cuda", enabled=False):
+            embedding = encode()
+        if not torch.isfinite(embedding).all():
+            raise ValueError("Non-finite MuQ embedding in FP32")
+    return embedding
+
+
+def extract_short_windows(segment, short_samples, ssl_batch_size, encode):
+    # Batch only equal-length full windows; do not pad the final window.
+    full_count = segment.numel() // short_samples
+    musicfm_parts, muq_parts = [], []
+    for first in range(0, full_count, ssl_batch_size):
+        last = min(first + ssl_batch_size, full_count)
+        batch = segment[first * short_samples:last * short_samples].reshape(
+            last - first, short_samples
+        )
+        musicfm_emb, muq_emb = encode(batch)
+        musicfm_parts.append(musicfm_emb.reshape(1, -1, musicfm_emb.shape[-1]))
+        muq_parts.append(muq_emb.reshape(1, -1, muq_emb.shape[-1]))
+    tail = segment[full_count * short_samples:]
+    if tail.numel() > 1024:
+        musicfm_emb, muq_emb = encode(tail.unsqueeze(0))
+        musicfm_parts.append(musicfm_emb)
+        muq_parts.append(muq_emb)
+    return torch.cat(musicfm_parts, dim=1), torch.cat(muq_parts, dim=1)
+
+
+@torch.inference_mode()
+def infer_audio(item, runtime, args):
+    amp_dtype = runtime[-1]
+    attention_context = (
+        sdpa_kernel(SDPBackend.MATH) if args.attention == "math" else nullcontext()
+    )
+    with attention_context, torch.autocast(
+        "cuda", dtype=amp_dtype, enabled=amp_dtype != torch.float32
+    ):
+        return infer_audio_impl(item, runtime, args)
+
+
+def infer_audio_impl(item, runtime, args):
+    device, hp, muq, musicfm, model, dataset_ids, label_id_masks, amp_dtype = runtime
     wav, _ = librosa.load(item, sr=INPUT_SAMPLING_RATE)
-    audio = torch.tensor(wav).to(device)
-    if audio.numel() <= 1024:
-        raise ValueError("Audio is too short for inference")
-    if not torch.isfinite(audio).all():
+    if not np.isfinite(wav).all():
         raise ValueError("Audio contains non-finite samples")
+    audio = torch.from_numpy(wav)
 
     long_samples = LONG_WINDOW_SECONDS * INPUT_SAMPLING_RATE
     short_samples = SHORT_WINDOW_SECONDS * INPUT_SAMPLING_RATE
+    min_long_samples = max(
+        1025,
+        math.ceil(hp.down_sample_conv_kernel_size * INPUT_SAMPLING_RATE / SSL_FRAME_RATE),
+    )
     chunks = []
+
+    def encode(batch):
+        musicfm_emb = musicfm(batch, layer=10)
+        muq_emb = extract_muq(muq, batch, args.muq_fp32 or amp_dtype == torch.float32)
+        return musicfm_emb, muq_emb
+
     for start in range(0, audio.numel(), long_samples):
-        segment = audio[start : start + long_samples]
-        if segment.numel() <= 1024:
-            break
+        segment = audio[start:start + long_samples]
+        if segment.numel() < min_long_samples:
+            if chunks:
+                break
+            raise ValueError("Audio is too short for inference")
+        segment = segment.to(device)
+        musicfm_long, muq_long = encode(segment.unsqueeze(0))
 
-        muq_long = muq(segment.unsqueeze(0), output_hidden_states=True)["hidden_states"][10]
-        torch.cuda.empty_cache()
-        musicfm_long = musicfm(segment.unsqueeze(0), layer=10)
-        torch.cuda.empty_cache()
-
-        muq_short, musicfm_short = [], []
-        for offset in range(0, segment.numel(), short_samples):
-            part = segment[offset : offset + short_samples]
-            if part.numel() <= 1024:
-                continue
-            muq_short.append(
-                muq(part.unsqueeze(0), output_hidden_states=True)["hidden_states"][10]
+        if segment.numel() <= short_samples:
+            musicfm_short, muq_short = musicfm_long, muq_long
+        else:
+            musicfm_short, muq_short = extract_short_windows(
+                segment, short_samples, args.ssl_batch_size, encode
             )
-            torch.cuda.empty_cache()
-            musicfm_short.append(musicfm(part.unsqueeze(0), layer=10))
-            torch.cuda.empty_cache()
-        if not muq_short or not musicfm_short:
-            raise ValueError("No short-window embeddings")
 
-        embeddings = [
-            torch.cat(musicfm_short, dim=1),
-            torch.cat(muq_short, dim=1),
-            musicfm_long,
-            muq_long,
-        ]
+        embeddings = [musicfm_short, muq_short, musicfm_long, muq_long]
         lengths = [x.shape[1] for x in embeddings]
-        if max(lengths) - min(lengths) > 4:
-            raise ValueError(f"Embedding shapes differ too much: {lengths}")
         length = min(lengths)
         if length < hp.down_sample_conv_kernel_size:
+            if chunks and segment.numel() < long_samples:
+                break
             raise ValueError("Not enough embedding frames for downsampling")
-        fused = torch.cat([x[:, :length, :] for x in embeddings], dim=-1)
+        if max(lengths) - length > 4:
+            raise ValueError(f"Embedding shapes differ too much: {lengths}")
+        fused = torch.cat([x[:, :length, :].to(amp_dtype) for x in embeddings], dim=-1)
+        del embeddings, musicfm_short, muq_short, musicfm_long, muq_long, segment
         if fused.shape[-1] != hp.input_dim_raw:
             raise ValueError(f"Unexpected fused feature dimension: {fused.shape[-1]}")
 
@@ -219,7 +309,7 @@ def infer_audio(item, runtime, no_rule_post_processing):
             or expected <= 0
         ):
             raise ValueError("Unexpected SongFormer output shape")
-        if segment.numel() == long_samples:
+        if min(audio.numel() - start, long_samples) == long_samples:
             nominal_frames = LONG_WINDOW_SECONDS * SSL_FRAME_RATE
             nominal_output = (
                 nominal_frames + 2 * hp.down_sample_conv_padding
@@ -230,16 +320,15 @@ def infer_audio(item, runtime, no_rule_post_processing):
                     f"Full window at sample {start} has {expected} output frames "
                     f"(nominal {nominal_output}); retaining actual aligned frames"
                 )
-        if not torch.isfinite(boundary).all() or not torch.isfinite(
-            functions[..., list(ALLOWED_LABEL_IDS)]
-        ).all():
-            raise ValueError("Non-finite model logits")
         chunks.append({
             "boundary_logits": boundary.to(device="cpu", dtype=torch.float64),
             "function_logits": functions.to(device="cpu", dtype=torch.float64),
         })
-        del embeddings, fused, logits, boundary, functions
-        del muq_long, musicfm_long, muq_short, musicfm_short
+        del fused, logits, boundary, functions
+        if not torch.isfinite(chunks[-1]["boundary_logits"]).all() or not torch.isfinite(
+            chunks[-1]["function_logits"][..., list(ALLOWED_LABEL_IDS)]
+        ).all():
+            raise ValueError("Non-finite model logits")
     if not chunks:
         raise ValueError("Audio is too short for inference")
 
@@ -250,7 +339,7 @@ def infer_audio(item, runtime, no_rule_post_processing):
     msa = postprocess_functional_structure(logits, hp)
     if msa[-1][1] != "end":
         raise ValueError("Postprocessing returned no end marker")
-    if not no_rule_post_processing:
+    if not args.no_rule_post_processing:
         msa = rule_post_processing(msa)
     return [
         {"label": label, "start": start, "end": msa[i + 1][0]}
@@ -285,7 +374,7 @@ def inference(rank, worker_id, queue_input, queue_output, args):
             queue_output.put(("worker_done", worker_id, None))
             return
         try:
-            segments = infer_audio(item, runtime, args.no_rule_post_processing)
+            segments = infer_audio(item, runtime, args)
             write_output(item, args.output_path, segments)
         except Exception:
             logger.exception(f"Worker {worker_id} failed on {item}")
@@ -347,6 +436,8 @@ def main(args):
 
     if args.gpu_num <= 0 or args.num_thread_per_gpu <= 0:
         raise ValueError("GPU and process counts must be positive")
+    if args.ssl_batch_size <= 0:
+        raise ValueError("SSL batch size must be positive")
     if args.gpu_num > torch.cuda.device_count():
         raise ValueError("Requested GPU count exceeds visible CUDA devices")
     args.checkpoint = os.path.abspath(os.path.join(CKPT_DIR, args.checkpoint))
@@ -366,7 +457,7 @@ def main(args):
     if args.debug:
         runtime = load_models(0, args)
         item = processing_ids[0]
-        segments = infer_audio(item, runtime, args.no_rule_post_processing)
+        segments = infer_audio(item, runtime, args)
         write_output(item, args.output_path, segments)
         return 0
 
@@ -434,6 +525,14 @@ if __name__ == "__main__":
     parser.add_argument("--no_rule_post_processing", action="store_true")
     parser.add_argument("--overwrite", action="store_true", help="Regenerate existing outputs")
     parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--precision", choices=["auto", "bf16", "fp16", "fp32"],
+                        default="auto", help="CUDA inference precision")
+    parser.add_argument("--attention", choices=["auto", "math"], default="auto",
+                        help="PyTorch SDPA backend selection")
+    parser.add_argument("--muq_fp32", action="store_true",
+                        help="Disable autocast for MuQ")
+    parser.add_argument("--ssl_batch_size", type=int, default=1,
+                        help="Batch size for full 30-second SSL windows")
     try:
         raise SystemExit(main(parser.parse_args()))
     except KeyboardInterrupt:

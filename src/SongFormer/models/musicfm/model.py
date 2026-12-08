@@ -29,6 +29,7 @@ from transformers.models.wav2vec2_conformer.modeling_wav2vec2_conformer import (
 
 from .conv import Conv2dSubsampling
 from .features import MelSTFT
+from ..sdpa import extract_conformer_hidden_state
 
 
 # Checkpoint tensors not used for feature extraction.
@@ -50,7 +51,7 @@ class MusicFM(nn.Module):
             self.stat = json.load(f)
 
         self.preprocessor_melspec_2048 = MelSTFT(
-            n_fft=2048, hop_length=240, is_db=True
+            n_fft=2048, hop_length=240
         )
         self.conv = Conv2dSubsampling(
             1, 512, 1024, strides=[2, 2], n_bands=128
@@ -58,8 +59,6 @@ class MusicFM(nn.Module):
         config = Wav2Vec2ConformerConfig.from_json_file(
             os.path.join(os.path.dirname(__file__), "config.json")
         )
-        config.num_hidden_layers = 12
-        config.hidden_size = 1024
         self.conformer = Wav2Vec2ConformerEncoder(config)
 
         # Load the pretrained encoder weights.
@@ -76,13 +75,11 @@ class MusicFM(nn.Module):
 
     @torch.no_grad()
     def forward(self, audio, layer=10):
-        features = self.preprocessor_melspec_2048.float()(audio.float())[..., :-1]
-        if audio.dtype == torch.float16:
-            features = features.half()
-        features = (
-            features - self.stat["melspec_2048_mean"]
-        ) / self.stat["melspec_2048_std"]
-        outputs = self.conformer(
-            self.conv(features), output_hidden_states=True
+        with torch.autocast("cuda", enabled=False):
+            features = self.preprocessor_melspec_2048(audio.float())[..., :-1]
+            features = (
+                features - self.stat["melspec_2048_mean"]
+            ) / self.stat["melspec_2048_std"]
+        return extract_conformer_hidden_state(
+            self.conformer, self.conv(features), layer=layer
         )
-        return outputs.hidden_states[layer]

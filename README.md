@@ -51,6 +51,10 @@ CUDA_VISIBLE_DEVICES=0 bash src/SongFormer/infer.sh \
 | `--no_rule_post_processing` | Disable rule-based postprocessing |
 | `--overwrite` | Regenerate existing outputs |
 | `--debug` | Process only the first pending audio file |
+| `--precision` | CUDA autocast: auto (default), bf16, fp16 or fp32 |
+| `--attention` | PyTorch SDPA backend: auto (default) or math |
+| `--muq_fp32` | Disable autocast for MuQ |
+| `--ssl_batch_size` | Batch size for full 30-second SSL windows (default: 1) |
 
 Checkpoint and configuration paths may be absolute or relative to
 `src/SongFormer/ckpts` and `src/SongFormer/configs`, respectively.
@@ -59,6 +63,21 @@ Custom model modules must implement `Model.predict_logits`.
 
 Each worker loads its own models. Inference exits with a nonzero status if
 an input or worker fails.
+
+Inference uses PyTorch AMP (BF16 on supported Ampere or newer GPUs, FP16
+on Volta/Turing, otherwise FP32). Audio preprocessing stays FP32. MuQ,
+MusicFM and SongFormer use native scaled dot product attention (SDPA);
+PyTorch selects Flash Attention or another supported backend automatically.
+No external Flash Attention package is required. Use `--precision fp32
+--attention math` for a full-precision math-backend run (which can use
+substantially more memory). MuQ retries non-finite mixed-precision
+embeddings with autocast disabled; use `--muq_fp32` if needed.
+TF32 is enabled in mixed-precision modes on supported GPUs.
+
+The SSL encoders stop at hidden layer 10 instead of computing unused
+layers or prediction heads. Identical short and long windows reuse
+embeddings. Increase `--ssl_batch_size` if GPU memory permits; full
+30-second windows are batched without padding the tail.
 
 For direct Python invocation:
 
@@ -75,6 +94,7 @@ with `label`, `start` and `end` (seconds). Labels are `intro`, `verse`,
 
 Audio is processed in 420-second chunks with 30-second local embeddings
 and full-song postprocessing. Times are derived from model output frames.
+Very short final windows that cannot produce a downsampled frame are skipped.
 Valid existing outputs are skipped by default. Use `--overwrite` after
 changing inputs, model settings or postprocessing options. Input filenames
 must have distinct stems.
