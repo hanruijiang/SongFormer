@@ -15,7 +15,7 @@ import torch
 from ema_pytorch import EMA
 from loguru import logger
 from muq import MuQ
-from musicfm.model.musicfm_25hz import MusicFM25Hz
+from models.musicfm import MusicFM
 from omegaconf import OmegaConf
 from tqdm import tqdm
 
@@ -118,8 +118,7 @@ def inference(rank, queue_input: mp.Queue, queue_output: mp.Queue, args):
     muq = muq.to(device).eval()
 
     # MusicFM model loading
-    musicfm = MusicFM25Hz(
-        is_flash=False,
+    musicfm = MusicFM(
         stat_path=os.path.join(MUSICFM_HOME_PATH, "msd_stats.json"),
         model_path=os.path.join(MUSICFM_HOME_PATH, "pretrained_msd.pt"),
     )
@@ -198,11 +197,9 @@ def inference(rank, queue_input: mp.Queue, queue_output: mp.Queue, args):
                     torch.cuda.empty_cache()
 
                     # MusicFM embedding
-                    _, musicfm_hidden_states = musicfm.get_predictions(
-                        audio_seg.unsqueeze(0)
+                    musicfm_embd_420s = musicfm(
+                        audio_seg.unsqueeze(0), layer=10
                     )
-                    musicfm_embd_420s = musicfm_hidden_states[10]
-                    del musicfm_hidden_states
                     torch.cuda.empty_cache()
 
                     wraped_muq_embd_30s = []
@@ -227,9 +224,10 @@ def inference(rank, queue_input: mp.Queue, queue_output: mp.Queue, args):
                         )
                         torch.cuda.empty_cache()
                         wraped_musicfm_embd_30s.append(
-                            musicfm.get_predictions(
-                                audio[start_idx_30s:end_idx_30s].unsqueeze(0)
-                            )[1][10]
+                            musicfm(
+                                audio[start_idx_30s:end_idx_30s].unsqueeze(0),
+                                layer=10,
+                            )
                         )
                         torch.cuda.empty_cache()
 

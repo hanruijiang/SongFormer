@@ -1,3 +1,0 @@
-[submodule "src/third_party/musicfm"]
-	path = src/third_party/musicfm
-	url = https://github.com/minzwon/musicfm.git
