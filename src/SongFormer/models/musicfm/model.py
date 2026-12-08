@@ -13,10 +13,10 @@
 # LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 # IN THE SOFTWARE.
 
-"""Inference-only MusicFM, adapted from minzwon/musicfm (see README.md)."""
+"""MusicFM hidden-state extraction."""
 
 import json
-from pathlib import Path
+import os
 
 import torch
 from torch import nn
@@ -31,8 +31,7 @@ from .conv import Conv2dSubsampling
 from .features import MelSTFT
 
 
-# These tensors belong to unused training/classification branches of the
-# original MusicFM model. All remaining keys must match strictly.
+# Checkpoint tensors not used for feature extraction.
 UNUSED_CHECKPOINT_KEYS = {
     "linear.weight",
     "linear.bias",
@@ -50,7 +49,6 @@ class MusicFM(nn.Module):
         with open(stat_path, encoding="utf-8") as f:
             self.stat = json.load(f)
 
-        # Keep the original names and architecture for checkpoint loading.
         self.preprocessor_melspec_2048 = MelSTFT(
             n_fft=2048, hop_length=240, is_db=True
         )
@@ -58,14 +56,13 @@ class MusicFM(nn.Module):
             1, 512, 1024, strides=[2, 2], n_bands=128
         )
         config = Wav2Vec2ConformerConfig.from_json_file(
-            str(Path(__file__).with_name("config.json"))
+            os.path.join(os.path.dirname(__file__), "config.json")
         )
         config.num_hidden_layers = 12
         config.hidden_size = 1024
         self.conformer = Wav2Vec2ConformerEncoder(config)
 
-        # The upstream checkpoint is a trusted Lightning-style .pt file,
-        # with each model key prefixed by "model.".
+        # Load the pretrained encoder weights.
         checkpoint = torch.load(model_path, map_location="cpu", weights_only=False)
         state = checkpoint["state_dict"]
         if not all(key.startswith("model.") for key in state):
@@ -79,8 +76,6 @@ class MusicFM(nn.Module):
 
     @torch.no_grad()
     def forward(self, audio, layer=10):
-        # Match the original preprocessing, including the final mel frame
-        # removal and the float32 frontend for half-precision input.
         features = self.preprocessor_melspec_2048.float()(audio.float())[..., :-1]
         if audio.dtype == torch.float16:
             features = features.half()

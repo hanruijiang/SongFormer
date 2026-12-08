@@ -1,11 +1,6 @@
-# SongFormer — Inference
+# SongFormer
 
-Inference-only adaptation of [ASLP-lab/SongFormer](https://github.com/ASLP-lab/SongFormer)
-for music structure analysis. Given audio files, it outputs labeled time segments
-as JSON. Training, dataset preparation, evaluation and the Gradio demo are not
-included. MusicFM's inference frontend and encoder are vendored in
-[`src/SongFormer/models/musicfm`](src/SongFormer/models/musicfm); MuQ is installed
-from PyPI. No Git submodules are required.
+SongFormer analyzes music structure and outputs labeled time segments as JSON.
 
 ## Setup
 
@@ -21,22 +16,22 @@ pip install -r requirements.txt
 python src/SongFormer/utils/fetch_pretrained.py
 ```
 
-The downloader verifies the three required local checkpoint files against
-`src/SongFormer/ckpts/md5sum.txt`, re-downloads missing or corrupt files, and
-only replaces a file after verification. MuQ's pretrained weights are fetched
-from Hugging Face on first use. Set `HF_HOME` to customize the Hub cache or
-`HF_ENDPOINT` to use a compatible mirror for both downloads and MuQ.
+The downloader prepares SongFormer, MusicFM and MuQ. SongFormer and MusicFM
+checkpoints are verified against `src/SongFormer/ckpts/md5sum.txt`. MuQ is
+downloaded at a pinned revision into the Hugging Face cache. Inference loads
+all models locally after setup. Set `HF_HOME` to customize the cache or
+`HF_ENDPOINT` to use a mirror. Use the same cache for setup and inference.
 
-Optional manual verification:
+WAV, FLAC, OGG and MP3 are generally supported by SoundFile. For other
+formats such as M4A and AAC, install FFmpeg and make it available on PATH:
 
 ```bash
-(cd src/SongFormer/ckpts && md5sum -c md5sum.txt)
+conda install -c conda-forge ffmpeg
 ```
 
-## Run inference
+## Inference
 
-Create an SCP text file with one absolute audio path per line. From the
-repository root:
+Create an SCP text file with one audio path per line. From the repository root:
 
 ```bash
 printf '%s\n' /absolute/path/song.wav > songs.scp
@@ -44,22 +39,28 @@ CUDA_VISIBLE_DEVICES=0 bash src/SongFormer/infer.sh \
   -i "$PWD/songs.scp" -o "$PWD/results" -gn 1 -tn 1
 ```
 
-`-gn` specifies the number of visible GPUs to use; `-tn` specifies processes
-per GPU. Each worker loads its own models. `--debug` processes only the first
-pending audio file without spawning workers. The process returns a nonzero exit
-status if any input fails or a worker cannot initialize.
+| Option | Description |
+| --- | --- |
+| `-i`, `--input_path` | Input SCP file |
+| `-o`, `--output_path` | Output directory |
+| `-gn`, `--gpu_num` | Number of visible GPUs (default: 1) |
+| `-tn`, `--num_thread_per_gpu` | Processes per GPU (default: 1) |
+| `--model` | Model module (default: SongFormer) |
+| `--checkpoint` | Checkpoint (default: SongFormer.safetensors) |
+| `--config_path` | Configuration (default: SongFormer.yaml) |
+| `--no_rule_post_processing` | Disable rule-based postprocessing |
+| `--overwrite` | Regenerate existing outputs |
+| `--debug` | Process only the first pending audio file |
 
-The default model is `SongFormer`; the default checkpoint and configuration
-are `SongFormer.safetensors` and `SongFormer.yaml`. Use `--checkpoint` and
-`--config_path` with absolute paths or paths relative to
+Checkpoint and configuration paths may be absolute or relative to
 `src/SongFormer/ckpts` and `src/SongFormer/configs`, respectively.
-The architecture and label IDs must remain compatible with the checkpoint.
-Custom `--model` modules must implement the current `Model.predict_logits`
-interface. The original `.pt` checkpoint format is also supported, but only
-load trusted PyTorch checkpoint files. Use `--no_rule_post_processing` to
-disable the optional rule-based postprocessing.
+Checkpoints may use the `.safetensors` or trusted `.pt` format.
+Custom model modules must implement `Model.predict_logits`.
 
-For direct Python invocation, from the repository root:
+Each worker loads its own models. Inference exits with a nonzero status if
+an input or worker fails.
+
+For direct Python invocation:
 
 ```bash
 PYTHONPATH="$PWD/src/SongFormer${PYTHONPATH:+:$PYTHONPATH}" \
@@ -68,29 +69,24 @@ PYTHONPATH="$PWD/src/SongFormer${PYTHONPATH:+:$PYTHONPATH}" \
 
 ## Output
 
-Each audio file produces `results/<audio-stem>.json`, a list of labeled
-segments with `label`, `start` and `end` (seconds). The eight possible
-labels are `intro`, `verse`, `chorus`, `bridge`, `inst`, `outro`,
-`silence` and `pre-chorus`. Valid existing output files are skipped; invalid
-files are regenerated. Duplicate input paths are deduplicated, and different
-inputs with the same stem are rejected to prevent output collisions.
-Audio is processed in non-overlapping 420-second chunks with 30-second
-local embeddings and one full-song postprocessing pass. Times are derived
-from the aligned model output frames, not exact waveform sample boundaries.
+Each audio file produces `results/<audio-stem>.json`, a list of segments
+with `label`, `start` and `end` (seconds). Labels are `intro`, `verse`,
+`chorus`, `bridge`, `inst`, `outro`, `silence` and `pre-chorus`.
+
+Audio is processed in 420-second chunks with 30-second local embeddings
+and full-song postprocessing. Times are derived from model output frames.
+Valid existing outputs are skipped by default. Use `--overwrite` after
+changing inputs, model settings or postprocessing options. Input filenames
+must have distinct stems.
 
 ## Attribution and license
 
-Original work: Chunbo Hao, Ruibin Yuan, Jixun Yao, Qixin Deng, Xinyi Bai,
-Yanbo Wang, Wei Xue, and Lei Xie,
-[SongFormer: Scaling Music Structure Analysis with Heterogeneous Supervision](https://arxiv.org/abs/2510.02797),
-2026.
+Inference adaptation of [ASLP-lab/SongFormer](https://github.com/ASLP-lab/SongFormer):
+Chunbo Hao, Ruibin Yuan, Jixun Yao, Qixin Deng, Xinyi Bai, Yanbo Wang,
+Wei Xue, and Lei Xie,
+[SongFormer: Scaling Music Structure Analysis with Heterogeneous Supervision](https://arxiv.org/abs/2510.02797).
+Licensed under [CC BY 4.0](LICENSE).
 
-This repository has been modified to retain inference only. Original
-SongFormer code is licensed under [CC BY 4.0](LICENSE).
-
-MusicFM is adapted from [minzwon/musicfm](https://github.com/minzwon/musicfm)
-at commit `b83ebedb401bcef639b26b05c0c8bee1dc2dfe71`. Its MIT-licensed code
-and the Apache-2.0 Conformer configuration retain their respective licenses;
-see the [vendored source notes and license](src/SongFormer/models/musicfm/README.md).
-MuQ is provided by [tencent-ailab/MuQ](https://github.com/tencent-ailab/MuQ).
-Third-party checkpoints remain external and retain their respective licenses.
+MusicFM: [source and licenses](src/SongFormer/models/musicfm/README.md).
+MuQ: [tencent-ailab/MuQ](https://github.com/tencent-ailab/MuQ).
+Pretrained checkpoints retain their respective licenses.

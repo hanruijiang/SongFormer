@@ -1,16 +1,17 @@
-"""Fetch and verify the original inference checkpoints."""
+"""Download the pretrained models for inference."""
 
 import hashlib
 import os
 import shutil
-import tempfile
-from pathlib import Path
 
-from huggingface_hub import hf_hub_download
+from huggingface_hub import hf_hub_download, snapshot_download
 
 
-CKPT_DIR = Path(__file__).resolve().parents[1] / "ckpts"
-# Pin the source snapshots; the manifest also checks the downloaded bytes.
+CKPT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ckpts")
+MUQ_REPO_ID = "OpenMuQ/MuQ-large-msd-iter"
+MUQ_REVISION = "0562a57814f6f8bbd9fdea0a25921a2fce1a841a"
+MUQ_FILES = ("config.json", "model.safetensors")
+
 FILES = {
     "MusicFM/msd_stats.json": (
         "minzwon/MusicFM", "msd_stats.json",
@@ -29,56 +30,59 @@ FILES = {
 
 def md5sum(path):
     digest = hashlib.md5(usedforsecurity=False)
-    with Path(path).open("rb") as f:
+    with open(path, "rb") as f:
         for block in iter(lambda: f.read(1024 * 1024), b""):
             digest.update(block)
     return digest.hexdigest()
 
 
+def prepare_muq(local_files_only=False):
+    snapshot = snapshot_download(
+        repo_id=MUQ_REPO_ID,
+        revision=MUQ_REVISION,
+        allow_patterns=list(MUQ_FILES),
+        local_files_only=local_files_only,
+    )
+    for filename in MUQ_FILES:
+        if not os.path.isfile(os.path.join(snapshot, filename)):
+            raise FileNotFoundError(os.path.join(snapshot, filename))
+    return snapshot
+
+
 def download_verified(relative_path, repo_id, filename, revision, expected):
-    target = CKPT_DIR / relative_path
-    if target.is_file() and md5sum(target) == expected:
-        print(f"Verified existing checkpoint: {target}")
+    target = os.path.join(CKPT_DIR, relative_path)
+    if os.path.isfile(target) and md5sum(target) == expected:
+        print(f"Checkpoint ready: {target}")
         return
-    target.parent.mkdir(parents=True, exist_ok=True)
-    # The Hub client checks HTTP responses, honors HF_ENDPOINT/HF_HOME,
-    # and handles network timeouts and incomplete cached downloads.
+    os.makedirs(os.path.dirname(target), exist_ok=True)
     kwargs = dict(repo_id=repo_id, filename=filename, revision=revision)
-    cached = Path(hf_hub_download(**kwargs))
+    cached = hf_hub_download(**kwargs)
     if md5sum(cached) != expected:
-        cached = Path(hf_hub_download(**kwargs, force_download=True))
+        cached = hf_hub_download(**kwargs, force_download=True)
         if md5sum(cached) != expected:
             raise ValueError(f"MD5 mismatch for {repo_id}/{filename}")
 
-    temporary = None
+    temporary = f"{target}.{os.getpid()}.tmp"
     try:
-        with tempfile.NamedTemporaryFile(
-            dir=target.parent, prefix=f".{target.name}.",
-            suffix=".tmp", delete=False
-        ) as f:
-            temporary = Path(f.name)
         shutil.copyfile(cached, temporary)
-        if md5sum(temporary) != expected:
-            raise ValueError(f"MD5 mismatch while copying {target}")
         os.replace(temporary, target)
-        print(f"Verified checkpoint: {target}")
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        if os.path.exists(temporary):
+            os.remove(temporary)
+    print(f"Checkpoint ready: {target}")
 
 
 def download_all():
-    with (CKPT_DIR / "md5sum.txt").open(encoding="utf-8") as f:
+    with open(os.path.join(CKPT_DIR, "md5sum.txt"), encoding="utf-8") as f:
         checksums = {
             filename: digest
             for digest, filename in (line.split() for line in f if line.strip())
         }
-    if set(checksums) != set(FILES):
-        raise ValueError("Checkpoint manifest and download list differ")
     for relative_path, (repo_id, filename, revision) in FILES.items():
         download_verified(
             relative_path, repo_id, filename, revision, checksums[relative_path]
         )
+    print(f"MuQ checkpoint ready: {prepare_muq()}")
 
 
 if __name__ == "__main__":

@@ -4,8 +4,6 @@ import json
 import math
 import multiprocessing as mp
 import os
-import tempfile
-from pathlib import Path
 from queue import Empty
 
 import librosa
@@ -19,10 +17,11 @@ from tqdm import tqdm
 from labels import ALLOWED_LABEL_IDS, DATASET_ID, ID_TO_LABEL
 from models.musicfm import MusicFM
 from postprocessing.functional import SSL_FRAME_RATE, postprocess_functional_structure
+from utils.fetch_pretrained import prepare_muq
 
 
-PROJECT_DIR = Path(__file__).resolve().parents[1]
-CKPT_DIR = PROJECT_DIR / "ckpts"
+PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CKPT_DIR = os.path.join(PROJECT_DIR, "ckpts")
 INPUT_SAMPLING_RATE = 24000
 LONG_WINDOW_SECONDS = 420
 SHORT_WINDOW_SECONDS = 30
@@ -31,7 +30,7 @@ SHORT_WINDOW_SECONDS = 30
 def valid_output(path):
     """Only skip complete, structurally valid segment files."""
     try:
-        with path.open(encoding="utf-8") as f:
+        with open(path, encoding="utf-8") as f:
             segments = json.load(f)
         if not isinstance(segments, list) or not segments:
             return False
@@ -55,35 +54,34 @@ def valid_output(path):
         return False
 
 
-def get_processing_ids(input_path, output_dir):
+def get_processing_ids(input_path, output_dir, overwrite=False):
     """Deduplicate paths and reject ambiguous output filenames."""
     paths = {}
     with open(input_path, encoding="utf-8") as f:
         for line in f:
             if not line.strip():
                 continue
-            path = Path(line.strip()).expanduser().absolute()
-            stem = path.stem
-            resolved = path.resolve()
-            if stem in paths and paths[stem].resolve() != resolved:
+            path = os.path.abspath(os.path.expanduser(line.strip()))
+            stem = os.path.splitext(os.path.basename(path))[0]
+            if stem in paths and os.path.realpath(paths[stem]) != os.path.realpath(path):
                 raise ValueError(f"Different inputs share output stem {stem!r}")
             paths.setdefault(stem, path)
     return [
-        str(path)
+        path
         for stem, path in paths.items()
-        if not valid_output(output_dir / f"{stem}.json")
+        if overwrite or not valid_output(os.path.join(output_dir, f"{stem}.json"))
     ]
 
 
 def load_checkpoint(checkpoint_path):
-    checkpoint_path = Path(checkpoint_path)
-    if checkpoint_path.suffix == ".pt":
+    suffix = os.path.splitext(checkpoint_path)[1]
+    if suffix == ".pt":
         # Only load trusted PyTorch checkpoints.
         return torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if checkpoint_path.suffix == ".safetensors":
+    if suffix == ".safetensors":
         from safetensors.torch import load_file
 
-        return {"model_ema": load_file(str(checkpoint_path), device="cpu")}
+        return {"model_ema": load_file(checkpoint_path, device="cpu")}
     raise ValueError("Unsupported checkpoint format. Use .pt or .safetensors")
 
 
@@ -131,10 +129,10 @@ def load_models(rank, args):
     if hp.num_classes != 128 or hp.num_dataset_classes != 64:
         raise ValueError("The pretrained model requires 128 classes and 64 dataset IDs")
 
-    muq = MuQ.from_pretrained("OpenMuQ/MuQ-large-msd-iter").to(device).eval()
+    muq = MuQ.from_pretrained(args.muq_path, local_files_only=True).to(device).eval()
     musicfm = MusicFM(
-        stat_path=CKPT_DIR / "MusicFM" / "msd_stats.json",
-        model_path=CKPT_DIR / "MusicFM" / "pretrained_msd.pt",
+        stat_path=os.path.join(CKPT_DIR, "MusicFM", "msd_stats.json"),
+        model_path=os.path.join(CKPT_DIR, "MusicFM", "pretrained_msd.pt"),
     ).to(device).eval()
     module = importlib.import_module("models." + args.model)
     model = module.Model(hp)
@@ -146,7 +144,7 @@ def load_models(rank, args):
         model.load_state_dict(model_ema.ema_model.state_dict(), strict=True)
         del model_ema
     else:
-        logger.info("Loading original model parameters")
+        logger.info("Loading model parameters")
         model.load_state_dict(ckpt["model"], strict=True)
     del ckpt
     model = model.to(device).eval()
@@ -236,7 +234,6 @@ def infer_audio(item, runtime, no_rule_post_processing):
             functions[..., list(ALLOWED_LABEL_IDS)]
         ).all():
             raise ValueError("Non-finite model logits")
-        # Keep the original CPU float64 postprocessing precision.
         chunks.append({
             "boundary_logits": boundary.to(device="cpu", dtype=torch.float64),
             "function_logits": functions.to(device="cpu", dtype=torch.float64),
@@ -262,19 +259,16 @@ def infer_audio(item, runtime, no_rule_post_processing):
 
 
 def write_output(item, output_dir, segments):
-    target = Path(output_dir) / f"{Path(item).stem}.json"
-    temporary = None
+    stem = os.path.splitext(os.path.basename(item))[0]
+    target = os.path.join(output_dir, f"{stem}.json")
+    temporary = f"{target}.{os.getpid()}.tmp"
     try:
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=target.parent,
-            prefix=f".{target.stem}.", suffix=".tmp", delete=False
-        ) as f:
-            temporary = Path(f.name)
+        with open(temporary, "w", encoding="utf-8") as f:
             json.dump(segments, f, indent=4, ensure_ascii=False, allow_nan=False)
         os.replace(temporary, target)
     finally:
-        if temporary is not None:
-            temporary.unlink(missing_ok=True)
+        if os.path.exists(temporary):
+            os.remove(temporary)
 
 
 def inference(rank, worker_id, queue_input, queue_output, args):
@@ -341,14 +335,12 @@ def deal_with_output(queue_output, processes, length):
 
 
 def main(args):
-    # Paths for custom model/config files remain relative to their original
-    # directories unless the user supplies absolute paths.
-    args.input_path = Path(args.input_path).expanduser().resolve(strict=True)
-    if not args.input_path.is_file():
-        raise ValueError("Input SCP must be a file")
-    args.output_path = Path(args.output_path).expanduser().resolve()
-    args.output_path.mkdir(parents=True, exist_ok=True)
-    processing_ids = get_processing_ids(args.input_path, args.output_path)
+    args.input_path = os.path.abspath(os.path.expanduser(args.input_path))
+    args.output_path = os.path.abspath(os.path.expanduser(args.output_path))
+    os.makedirs(args.output_path, exist_ok=True)
+    processing_ids = get_processing_ids(
+        args.input_path, args.output_path, overwrite=args.overwrite
+    )
     if not processing_ids:
         logger.info("No pending audio files")
         return 0
@@ -357,15 +349,19 @@ def main(args):
         raise ValueError("GPU and process counts must be positive")
     if args.gpu_num > torch.cuda.device_count():
         raise ValueError("Requested GPU count exceeds visible CUDA devices")
-    args.checkpoint = (CKPT_DIR / args.checkpoint).resolve(strict=True)
-    args.config_path = (PROJECT_DIR / "configs" / args.config_path).resolve(strict=True)
+    args.checkpoint = os.path.abspath(os.path.join(CKPT_DIR, args.checkpoint))
+    args.config_path = os.path.abspath(os.path.join(PROJECT_DIR, "configs", args.config_path))
     for path in (
         args.checkpoint, args.config_path,
-        CKPT_DIR / "MusicFM" / "msd_stats.json",
-        CKPT_DIR / "MusicFM" / "pretrained_msd.pt",
+        os.path.join(CKPT_DIR, "MusicFM", "msd_stats.json"),
+        os.path.join(CKPT_DIR, "MusicFM", "pretrained_msd.pt"),
     ):
-        if not path.is_file():
+        if not os.path.isfile(path):
             raise FileNotFoundError(path)
+    try:
+        args.muq_path = prepare_muq(local_files_only=True)
+    except OSError as exc:
+        raise RuntimeError("Run src/SongFormer/utils/fetch_pretrained.py to prepare MuQ") from exc
 
     if args.debug:
         runtime = load_models(0, args)
@@ -436,6 +432,7 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint", default="SongFormer.safetensors")
     parser.add_argument("--config_path", default="SongFormer.yaml")
     parser.add_argument("--no_rule_post_processing", action="store_true")
+    parser.add_argument("--overwrite", action="store_true", help="Regenerate existing outputs")
     parser.add_argument("--debug", action="store_true")
     try:
         raise SystemExit(main(parser.parse_args()))

@@ -1,6 +1,5 @@
 import torch
 import torch.nn as nn
-from postprocessing.functional import postprocess_functional_structure
 from x_transformers import Encoder
 
 
@@ -117,7 +116,6 @@ class TimeDownsample(nn.Module):
 class Model(nn.Module):
     def __init__(self, config):
         super().__init__()
-        self.config = config
 
         self.input_norm = nn.LayerNorm(config.input_dim)
         self.mixed_win_downsample = nn.Linear(config.input_dim_raw, config.input_dim)
@@ -165,13 +163,3 @@ class Model(nn.Module):
             "function_logits": function_logits,
             "boundary_logits": boundary_logits,
         }
-
-    @torch.no_grad()
-    def infer(
-        self, input_embeddings, dataset_ids, label_id_masks, with_logits=False
-    ):
-        logits = self.predict_logits(
-            input_embeddings, dataset_ids, label_id_masks
-        )
-        msa_info = postprocess_functional_structure(logits, self.config)
-        return (msa_info, logits) if with_logits else msa_info
