@@ -4,12 +4,7 @@
 import numpy as np
 import torch.nn.functional as F
 import torch
-import librosa
-from typing import Union
-from scipy.signal import argrelextrema
-from scipy.interpolate import interp1d
 from numpy.lib.stride_tricks import sliding_window_view
-from numpy.typing import NDArray
 
 
 def local_maxima(tensor, filter_size=41):
@@ -43,26 +38,6 @@ def local_maxima(tensor, filter_size=41):
     output_arr = output_arr.reshape(original_shape)
 
     return output_arr, local_maxima_indices
-
-
-def local_maxima_numpy(arr, order=20):
-    is_batch = len(arr.shape) == 2
-    if is_batch:
-        return np.stack([local_maxima_numpy(x, order) for x in arr])
-
-    # Define a comparison function for argrelextrema to find local maxima
-    compare_func = np.greater
-
-    # Find the indices of the local maxima
-    local_maxima_indices = argrelextrema(arr, compare_func, order=order)
-
-    # Initialize a new numpy array with zeros and the same shape as the input array
-    output_arr = np.zeros_like(arr)
-
-    # Set the local maxima values in the output array
-    output_arr[local_maxima_indices] = arr[local_maxima_indices]
-
-    return output_arr
 
 
 def peak_picking(boundary_activation, window_past=12, window_future=6):

@@ -8,8 +8,10 @@ from .helpers import (
     peak_picking,
     # event_frames_to_time,
 )
-from dataset.label2id import LABEL_TO_ID, ID_TO_LABEL
-from dataset.custom_types import MsaInfo
+from labels import ID_TO_LABEL
+from typing import List, Tuple
+
+MsaInfo = List[Tuple[float, str]]
 
 
 def event_frames_to_time(frame_rates, boundary: np.array):
@@ -51,7 +53,7 @@ def postprocess_functional_structure(
     pred_boundary_times = event_frames_to_time(
         frame_rates=config.frame_rates, boundary=np.flatnonzero(boundary)
     )
-    if pred_boundary_times[0] != 0:
+    if len(pred_boundary_times) == 0 or pred_boundary_times[0] != 0:
         pred_boundary_times = np.insert(pred_boundary_times, 0, 0)
     if pred_boundary_times[-1] != duration:
         pred_boundary_times = np.append(pred_boundary_times, duration)
