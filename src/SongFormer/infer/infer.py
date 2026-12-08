@@ -8,11 +8,7 @@ import time
 from argparse import Namespace
 from pathlib import Path
 
-# monkey patch to fix issues in msaf
-import scipy
 import numpy as np
-
-scipy.inf = np.inf
 
 import librosa
 import torch
@@ -36,7 +32,7 @@ DATASET_IDS = [5]
 TIME_DUR = 420
 INPUT_SAMPLING_RATE = 24000
 
-from dataset.label2id import DATASET_ID_ALLOWED_LABEL_IDS, DATASET_LABEL_TO_DATASET_ID
+from labels import DATASET_ID_ALLOWED_LABEL_IDS, DATASET_LABEL_TO_DATASET_ID
 from postprocessing.functional import postprocess_functional_structure
 
 
@@ -192,7 +188,7 @@ def inference(rank, queue_input: mp.Queue, queue_output: mp.Queue, args):
                     if start_idx >= audio.shape[-1]:
                         break
                     if end_idx - start_idx <= 1024:
-                        continue
+                        break
                     audio_seg = audio[start_idx:end_idx]
 
                     # MuQ embedding
@@ -295,8 +291,10 @@ def inference(rank, queue_input: mp.Queue, queue_output: mp.Queue, args):
                     lens += end_frame - start_frame
 
                     i += hop_size
-                logits["function_logits"] /= logits_num["function_logits"]
-                logits["boundary_logits"] /= logits_num["boundary_logits"]
+                if lens == 0:
+                    raise ValueError("Audio is too short for inference")
+                logits["function_logits"] /= np.maximum(logits_num["function_logits"], 1)
+                logits["boundary_logits"] /= np.maximum(logits_num["boundary_logits"], 1)
 
                 logits["function_logits"] = torch.from_numpy(
                     logits["function_logits"][:lens]
@@ -372,6 +370,9 @@ def main(args):
 
     processes = []
 
+    if not processing_ids:
+        return
+
     if debug:
         queue_input.put(processing_ids[0])
         queue_input.put(None)
@@ -424,9 +425,9 @@ if __name__ == "__main__":
         default=1,
         help="Number of threads per GPU, default is 1",
     )
-    parser.add_argument("--model", type=str, help="Model to use")
-    parser.add_argument("--checkpoint", type=str, help="Checkpoint path")
-    parser.add_argument("--config_path", type=str, help="Configuration file path")
+    parser.add_argument("--model", type=str, default="SongFormer", help="Model to use")
+    parser.add_argument("--checkpoint", type=str, default="SongFormer.safetensors", help="Checkpoint path")
+    parser.add_argument("--config_path", type=str, default="SongFormer.yaml", help="Configuration file path")
     parser.add_argument(
         "--no_rule_post_processing",
         action="store_true",
