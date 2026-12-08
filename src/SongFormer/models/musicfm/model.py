@@ -73,13 +73,12 @@ class MusicFM(nn.Module):
         }
         self.load_state_dict(state, strict=True)
 
-    @torch.no_grad()
-    def forward(self, audio, layer=10):
+    def forward(self, audio):
         with torch.autocast("cuda", enabled=False):
             features = self.preprocessor_melspec_2048(audio.float())[..., :-1]
             features = (
                 features - self.stat["melspec_2048_mean"]
             ) / self.stat["melspec_2048_std"]
         return extract_conformer_hidden_state(
-            self.conformer, self.conv(features), layer=layer
+            self.conformer, self.conv(features)
         )

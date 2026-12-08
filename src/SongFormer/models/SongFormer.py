@@ -1,4 +1,3 @@
-import torch
 import torch.nn as nn
 from x_transformers import Encoder
 
@@ -126,7 +125,6 @@ class Model(nn.Module):
         self.boundary_head = Head(config.transformer_input_dim, 1)
         self.function_head = Head(config.transformer_input_dim, config.num_classes)
 
-    @torch.no_grad()
     def predict_logits(self, input_embeddings, dataset_ids, label_id_masks):
         input_embeddings = self.mixed_win_downsample(input_embeddings)
         input_embeddings = self.input_norm(input_embeddings)

@@ -1,5 +1,5 @@
-# This file contains code adapted from the following sources:
-# [MIT license] https://github.com/mir-aidj/all-in-one/blob/main/src/allin1/postprocessing/helpers.py
+# Adapted from mir-aidj/all-in-one (MIT), Copyright (c) 2023 Taejun Kim.
+# See THIRD_PARTY_LICENSES.md at the repository root.
 
 import numpy as np
 import torch.nn.functional as F

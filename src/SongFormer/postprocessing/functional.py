@@ -1,5 +1,5 @@
-# This file contains code adapted from the following sources:
-# [MIT license] https://github.com/mir-aidj/all-in-one/blob/main/src/allin1/postprocessing/functional.py
+# Adapted from mir-aidj/all-in-one (MIT), Copyright (c) 2023 Taejun Kim.
+# See THIRD_PARTY_LICENSES.md at the repository root.
 
 import numpy as np
 import torch
@@ -11,7 +11,7 @@ SSL_FRAME_RATE = 25
 MsaInfo = List[Tuple[float, str]]
 
 
-def event_frames_to_time(frame_rates, boundary: np.array):
+def event_frames_to_time(frame_rates, boundary: np.ndarray):
     boundary = np.array(boundary)
     boundary_times = boundary / frame_rates
     return boundary_times
@@ -63,7 +63,7 @@ def postprocess_functional_structure(
     pred_labels = [p.mean(axis=1).argmax().item() for p in prob_segment_function]
 
     segments: MsaInfo = []
-    for (start, end), label in zip(pred_boundaries, pred_labels):
+    for (start, _), label in zip(pred_boundaries, pred_labels):
         segment = (float(start), str(ID_TO_LABEL[label]))
         segments.append(segment)
 

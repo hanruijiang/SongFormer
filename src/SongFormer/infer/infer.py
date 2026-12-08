@@ -1,5 +1,4 @@
 import argparse
-import importlib
 import json
 import math
 import multiprocessing as mp
@@ -13,28 +12,35 @@ import numpy as np
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from x_transformers.attend import Attend
-from ema_pytorch import EMA
 from loguru import logger
 from muq import MuQ
 from omegaconf import OmegaConf
+from safetensors.torch import load_file
 from tqdm import tqdm
 
 from labels import ALLOWED_LABEL_IDS, DATASET_ID, ID_TO_LABEL
+from models.SongFormer import Model
 from models.musicfm import MusicFM
-from models.sdpa import enable_conformer_sdpa, extract_conformer_hidden_state
+from models.sdpa import (
+    enable_conformer_sdpa,
+    extract_conformer_hidden_state,
+    truncate_conformer,
+)
 from postprocessing.functional import SSL_FRAME_RATE, postprocess_functional_structure
 from utils.fetch_pretrained import prepare_muq
 
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CKPT_DIR = os.path.join(PROJECT_DIR, "ckpts")
+SONGFORMER_CHECKPOINT = os.path.join(CKPT_DIR, "SongFormer.safetensors")
+SONGFORMER_CONFIG = os.path.join(PROJECT_DIR, "configs", "SongFormer.yaml")
 INPUT_SAMPLING_RATE = 24000
 LONG_WINDOW_SECONDS = 420
 SHORT_WINDOW_SECONDS = 30
 
 
 def valid_output(path):
-    """Only skip complete, structurally valid segment files."""
+    """Check the structure of an existing segment file."""
     try:
         with open(path, encoding="utf-8") as f:
             segments = json.load(f)
@@ -77,18 +83,6 @@ def get_processing_ids(input_path, output_dir, overwrite=False):
         for stem, path in paths.items()
         if overwrite or not valid_output(os.path.join(output_dir, f"{stem}.json"))
     ]
-
-
-def load_checkpoint(checkpoint_path):
-    suffix = os.path.splitext(checkpoint_path)[1]
-    if suffix == ".pt":
-        # Only load trusted PyTorch checkpoints.
-        return torch.load(checkpoint_path, map_location="cpu", weights_only=False)
-    if suffix == ".safetensors":
-        from safetensors.torch import load_file
-
-        return {"model_ema": load_file(checkpoint_path, device="cpu")}
-    raise ValueError("Unsupported checkpoint format. Use .pt or .safetensors")
 
 
 def rule_post_processing(msa_list):
@@ -149,33 +143,33 @@ def load_models(rank, args):
     amp_dtype = resolve_precision(args.precision)
     torch.backends.cuda.matmul.allow_tf32 = amp_dtype != torch.float32
     torch.backends.cudnn.allow_tf32 = amp_dtype != torch.float32
-    hp = OmegaConf.load(args.config_path)
-    if hp.num_classes != 128 or hp.num_dataset_classes != 64:
-        raise ValueError("The pretrained model requires 128 classes and 64 dataset IDs")
+    hp = OmegaConf.load(SONGFORMER_CONFIG)
 
-    muq = MuQ.from_pretrained(args.muq_path, local_files_only=True).to(device).eval()
+    muq = MuQ.from_pretrained(args.muq_path, local_files_only=True)
     musicfm = MusicFM(
         stat_path=os.path.join(CKPT_DIR, "MusicFM", "msd_stats.json"),
         model_path=os.path.join(CKPT_DIR, "MusicFM", "pretrained_msd.pt"),
-    ).to(device).eval()
-    module = importlib.import_module("models." + args.model)
-    model = module.Model(hp)
-    ckpt = load_checkpoint(args.checkpoint)
-    if ckpt.get("model_ema") is not None:
-        logger.info("Loading EMA model parameters")
-        model_ema = EMA(model, include_online_model=False)
-        model_ema.load_state_dict(ckpt["model_ema"], strict=True)
-        model.load_state_dict(model_ema.ema_model.state_dict(), strict=True)
-        del model_ema
-    else:
-        logger.info("Loading model parameters")
-        model.load_state_dict(ckpt["model"], strict=True)
-    del ckpt
+    )
+    truncate_conformer(muq.model.conformer)
+    truncate_conformer(musicfm.conformer)
+    muq = muq.to(device).eval()
+    musicfm = musicfm.to(device).eval()
+
+    model = Model(hp)
+    checkpoint = load_file(SONGFORMER_CHECKPOINT, device="cpu")
+    weights = {
+        key.removeprefix("ema_model."): value
+        for key, value in checkpoint.items()
+        if key.startswith("ema_model.")
+    }
+    model.load_state_dict(weights, strict=True)
+    del checkpoint, weights
     model = model.to(device).eval()
+
     enable_conformer_sdpa(musicfm.conformer)
     enable_conformer_sdpa(muq.model.conformer)
     if args.attention == "math":
-        # x-transformers selects its own SDPA context inside forward.
+        # Set the attention backend for x-transformers.
         for module in model.modules():
             if isinstance(module, Attend) and module.flash:
                 module.sdp_context_manager = partial(sdpa_kernel, SDPBackend.MATH)
@@ -188,8 +182,7 @@ def load_models(rank, args):
 
 
 def extract_muq(muq, audio, force_fp32):
-    # The pinned MuQ uses the same HF Conformer as MusicFM. Keep its
-    # waveform frontend and normalization in FP32 and skip the unused head.
+    # Extract normalized mel features in FP32.
     encoder = muq.model
     with torch.autocast("cuda", enabled=False):
         features = encoder.preprocessing(audio.float(), features=["melspec_2048"])
@@ -197,7 +190,7 @@ def extract_muq(muq, audio, force_fp32):
 
     def encode():
         return extract_conformer_hidden_state(
-            encoder.conformer, encoder.conv(features), layer=10
+            encoder.conformer, encoder.conv(features)
         )
 
     if force_fp32:
@@ -263,7 +256,7 @@ def infer_audio_impl(item, runtime, args):
     chunks = []
 
     def encode(batch):
-        musicfm_emb = musicfm(batch, layer=10)
+        musicfm_emb = musicfm(batch)
         muq_emb = extract_muq(muq, batch, args.muq_fp32 or amp_dtype == torch.float32)
         return musicfm_emb, muq_emb
 
@@ -294,31 +287,20 @@ def infer_audio_impl(item, runtime, args):
             raise ValueError(f"Embedding shapes differ too much: {lengths}")
         fused = torch.cat([x[:, :length, :].to(amp_dtype) for x in embeddings], dim=-1)
         del embeddings, musicfm_short, muq_short, musicfm_long, muq_long, segment
-        if fused.shape[-1] != hp.input_dim_raw:
-            raise ValueError(f"Unexpected fused feature dimension: {fused.shape[-1]}")
 
         logits = model.predict_logits(fused, dataset_ids, label_id_masks)
         boundary = logits["boundary_logits"]
         functions = logits["function_logits"]
-        expected = (
-            length + 2 * hp.down_sample_conv_padding - hp.down_sample_conv_kernel_size
-        ) // hp.down_sample_conv_stride + 1
-        if (
-            boundary.shape != (1, expected)
-            or functions.shape != (1, expected, hp.num_classes)
-            or expected <= 0
-        ):
-            raise ValueError("Unexpected SongFormer output shape")
         if min(audio.numel() - start, long_samples) == long_samples:
             nominal_frames = LONG_WINDOW_SECONDS * SSL_FRAME_RATE
             nominal_output = (
                 nominal_frames + 2 * hp.down_sample_conv_padding
                 - hp.down_sample_conv_kernel_size
             ) // hp.down_sample_conv_stride + 1
-            if expected != nominal_output:
-                logger.warning(
-                    f"Full window at sample {start} has {expected} output frames "
-                    f"(nominal {nominal_output}); retaining actual aligned frames"
+            if boundary.shape[1] != nominal_output:
+                raise ValueError(
+                    f"Unexpected frame count at sample {start}: "
+                    f"{boundary.shape[1]}, expected {nominal_output}"
                 )
         chunks.append({
             "boundary_logits": boundary.to(device="cpu", dtype=torch.float64),
@@ -337,8 +319,6 @@ def infer_audio_impl(item, runtime, args):
         for key in ("boundary_logits", "function_logits")
     }
     msa = postprocess_functional_structure(logits, hp)
-    if msa[-1][1] != "end":
-        raise ValueError("Postprocessing returned no end marker")
     if not args.no_rule_post_processing:
         msa = rule_post_processing(msa)
     return [
@@ -400,7 +380,6 @@ def receive(queue_output, processes, done):
                     )
             if all(p.exitcode is not None for p in processes):
                 raise RuntimeError("All workers exited before reporting all results")
-            # The timeout polls worker status; it is not an inference deadline.
 
 
 def deal_with_output(queue_output, processes, length):
@@ -440,10 +419,8 @@ def main(args):
         raise ValueError("SSL batch size must be positive")
     if args.gpu_num > torch.cuda.device_count():
         raise ValueError("Requested GPU count exceeds visible CUDA devices")
-    args.checkpoint = os.path.abspath(os.path.join(CKPT_DIR, args.checkpoint))
-    args.config_path = os.path.abspath(os.path.join(PROJECT_DIR, "configs", args.config_path))
     for path in (
-        args.checkpoint, args.config_path,
+        SONGFORMER_CHECKPOINT, SONGFORMER_CONFIG,
         os.path.join(CKPT_DIR, "MusicFM", "msd_stats.json"),
         os.path.join(CKPT_DIR, "MusicFM", "pretrained_msd.pt"),
     ):
@@ -466,7 +443,6 @@ def main(args):
     queue_output = context.Queue()
     processes = []
     finished = False
-    # No more workers than pending inputs.
     count = min(len(processing_ids), args.gpu_num * args.num_thread_per_gpu)
     try:
         for worker_id in range(count):
@@ -519,9 +495,6 @@ if __name__ == "__main__":
     parser.add_argument("--output_path", "-o", required=True, help="Output directory")
     parser.add_argument("--gpu_num", "-gn", type=int, default=1)
     parser.add_argument("--num_thread_per_gpu", "-tn", type=int, default=1)
-    parser.add_argument("--model", default="SongFormer")
-    parser.add_argument("--checkpoint", default="SongFormer.safetensors")
-    parser.add_argument("--config_path", default="SongFormer.yaml")
     parser.add_argument("--no_rule_post_processing", action="store_true")
     parser.add_argument("--overwrite", action="store_true", help="Regenerate existing outputs")
     parser.add_argument("--debug", action="store_true")
